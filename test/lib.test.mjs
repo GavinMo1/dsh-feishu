@@ -246,3 +246,37 @@ test('commands: toggling a multi-select option twice removes it', () => {
   state = applyClick(state, { qid: 'q1', sel: ['A'], toggle: true })
   assert.deepEqual([...state.get('q1')], ['B'])
 })
+
+test('jsonstore: five backup generations survive, so one bad write cannot erase the only table', () => {
+  const { file } = scratch('gen')
+  for (let index = 0; index < 7; index += 1) writeState(file, { generation: index })
+  const generations = []
+  for (let index = 0; index <= 4; index += 1) {
+    const candidate = index === 0 ? `${file}.bak` : `${file}.bak.${index}`
+    generations.push(fs.existsSync(candidate) ? index : -1)
+  }
+  assert.deepEqual(generations, [0, 1, 2, 3, 4], 'all five rotated copies exist')
+  assert.equal(JSON.parse(fs.readFileSync(`${file}.bak`, 'utf8')).generation, 5)
+  assert.equal(JSON.parse(fs.readFileSync(`${file}.bak.4`, 'utf8')).generation, 1)
+})
+
+test('groups: a damaged primary is refused even when a valid backup exists', () => {
+  const { file } = scratch('groups-strict')
+  const store = new GroupsStore(file)
+  store.load()
+  store.bind('sess-a', 'oc_1', 'DSH · A')
+  store.persist()
+  fs.writeFileSync(file, '{"version":1,"groups":', 'utf8')
+  const broken = new GroupsStore(file)
+  assert.equal(broken.load(), CORRUPT, 'no silent fallback to the backup')
+  assert.equal(broken.unusable, true)
+  assert.equal(broken.sessionForChat('oc_1'), undefined, 'routing is refused rather than served from a stale copy')
+})
+
+test('groups: an unknown version blocks writes instead of being overwritten', () => {
+  const { file } = scratch('groups-version')
+  writeState(file, { version: 99, groups: { keep: { chatId: 'oc_keep' } }, byChat: { oc_keep: 'keep' } })
+  const store = new GroupsStore(file)
+  assert.equal(store.load(), UNKNOWN_VERSION)
+  assert.equal(store.unusable, true)
+})

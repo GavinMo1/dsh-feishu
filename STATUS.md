@@ -76,3 +76,17 @@ node test/smoke.mjs        (FEISHU_BRIDGE_STATE=<temp>)
 | 「已连接」问候语 | **已补** | `index.js` `announce()`：通道 `ping` 通后，给每个已绑定群发一次「桥已上线（pid / 时间）」，每进程一次（`plugin.test.mjs` 断不重复） |
 
 `/stop` 的 `feishu-stop` 终止原因一直在（`index.js` 的 `cancelTurn`），未返工。
+
+## 安全审查（S1/S2/S4/S5）修复 —— v0.1.1
+
+| 项 | 处置 | 落点 / 证据 |
+|---|---|---|
+| **S1 `present` 可外发任意本机文件** | **已修**：路径白名单（工作区根 + 会话 cwd 子树），先 `realpath` 再判断；叠加硬拒清单 `~/.ssh` `~/.aws` `~/.claude` `~/.dsh` `~/.gnupg` `~/.config` + 桥自己的 `config.json`；拒绝时日志 `file-send-denied` + 群里一句人话。**没有加确认弹窗**（用户不看审批，弹了也不会点） | `lib/fileguard.js`；`test/fileguard.test.mjs` 9 条（工作区内放行 / 区外拒绝 / **symlink 逃逸拒绝** / 敏感目录即便在工作区内也拒绝 / 目录 / 缺失 / 空路径 / 显式额外拒绝项 / 前缀不误判）；`plugin.test.mjs` 断言群消息与文件转发 |
+| S2 投递文本无来源标记 | **已修**：插件侧在用户文本前加不可伪造的一行 `[飞书群消息 <open_id> @ <chat_id>]`；前缀由 Host 加，用户输入无法伪造 | `index.js::deliver`；`plugin.test.mjs` 断言前缀存在且正文保留 |
+| S4 一次 `/bind` 覆写未知版本表 | **已修**：`refuseGroupRouting` 接上（`resolveChat` 返回 `unusable`、`bindSession` 拒绝、`persistGroups` 拒绝）；`.bak` 轮转保 **5 代** | `index.js`、`lib/jsonstore.js`（`BACKUP_GENERATIONS`）、`lib/groups.js`；`lib.test.mjs` 断言 5 代都在 |
+| S5 主文件损坏静默退回旧绑定 | **已修**：`readState({recover:false})`，`groups.json` 损坏即拒绝路由并大声报错（群里提示怎么恢复），**不再**用 `.bak` 顶上 | 同上；`lib.test.mjs` 与 `plugin.test.mjs` 各一条 |
+| 死配置键 `paused` | **已删**（实际零减速带，留着比没有更坏） | `bridge/relay.mjs` |
+
+验证：`node --test test/{lib,cards,fileguard,plugin,defaults}.test.mjs` → **81 tests, 81 pass, exit 0**；`node test/smoke.mjs` → **19/19, exit 0**。
+
+备注：S1 的拒绝话术按 reason 分四种（敏感目录 / 不是文件 / 找不到 / 不在工作区），每条都带实际路径，避免「被拒了但不知道为什么」。

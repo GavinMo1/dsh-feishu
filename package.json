@@ -1,6 +1,6 @@
 {
   "name": "dsh-feishu-bridge",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Drive DeepSeek Harness from Feishu (Lark): one chat per session, a progress card that updates in place, a question menu on your phone, and full results in the chat.",
   "keywords": [
     "dsh",
@@ -40,7 +40,7 @@
     "@deepseek-ai/schemastery": ">=3.19.0"
   },
   "scripts": {
-    "test": "node --test test/lib.test.mjs test/cards.test.mjs test/plugin.test.mjs test/defaults.test.mjs",
+    "test": "node --test test/lib.test.mjs test/cards.test.mjs test/fileguard.test.mjs test/plugin.test.mjs test/defaults.test.mjs",
     "smoke": "node test/smoke.mjs"
   }
 }

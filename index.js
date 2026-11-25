@@ -28,6 +28,7 @@ import { files } from './lib/paths.js'
 import { GroupsStore, LIVE, CLOSED, DEAD } from './lib/groups.js'
 import { CardModel } from './lib/cardmodel.js'
 import { ABSENT, CORRUPT, RECOVERED, readState, writeState } from './lib/jsonstore.js'
+import { buildAllowedRoots, buildDeniedRoots, checkSendable, denialMessage } from './lib/fileguard.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 export const name = 'feishu-bridge'
@@ -332,20 +333,52 @@ class Bridge {
     } catch {
       return
     }
+    const policy = this.filePolicy(binding)
     const files = Array.isArray(args?.files) ? args.files : []
     let sent = 0
+    let denials = 0
     for (const entry of files) {
       if (sent >= 5) break
       const filePath = typeof entry === 'string' ? entry : entry?.path
       if (typeof filePath !== 'string' || filePath === '') continue
-      if (!fs.existsSync(filePath)) {
-        log('present-missing-file', { sessionId, filePath })
+      // A chat message can ask the agent to present anything this process can
+      // read, and a sent file cannot be unsent: the allowlist decides, not the model.
+      const verdict = checkSendable(filePath, policy)
+      if (verdict.ok !== true) {
+        log('file-send-denied', { sessionId, path: filePath, reason: verdict.reason })
+        if (denials < 3) {
+          denials += 1
+          this.channel.notify('notice', { sessionId, chatId: binding.chatId, text: denialMessage(verdict.reason, filePath) })
+        }
         continue
       }
       sent += 1
-      this.channel.notify('file/send', { sessionId, chatId: binding.chatId, filePath })
+      this.channel.notify('file/send', { sessionId, chatId: binding.chatId, filePath: verdict.path })
     }
     if (sent > 0) log('present-forwarded', { sessionId, files: sent })
+  }
+
+  /**
+   * The allowlist for outbound files, rebuilt per call: a workspace added minutes
+   * ago must be sendable without restarting the plugin.
+   */
+  filePolicy(binding) {
+    const workspacePaths = []
+    const registry = this.ctx.get('workspaceRegistry')
+    if (registry !== undefined && typeof registry.list === 'function') {
+      for (const workspace of registry.list()) {
+        if (typeof workspace?.path === 'string') workspacePaths.push(workspace.path)
+      }
+    }
+    const cwds = []
+    const live = binding?.sessionId === undefined ? undefined : this.ctx.sessions.get?.(binding.sessionId)
+    const header = live?.header
+    if (typeof header?.cwd === 'string') cwds.push(header.cwd)
+    else if (typeof this.config.default_workspace === 'string') cwds.push(this.config.default_workspace)
+    return {
+      allowedRoots: buildAllowedRoots({ workspacePaths, cwds }),
+      deniedRoots: buildDeniedRoots({ homeDir: os.homedir(), extra: [path.join(this.state.root, 'config.json')] }),
+    }
   }
 
   onSessionEvent(session, event) {
@@ -411,6 +444,9 @@ class Bridge {
 
   resolveChat(chatId) {
     if (typeof chatId !== 'string' || chatId === '') return { unmapped: true }
+    // Refuse rather than guess: a damaged table would otherwise route a message
+    // into whichever session happened to be recoverable.
+    if (this.refuseGroupRouting === true) return { unusable: true, detail: this.groups.loadDetail }
     const sessionId = this.groups.sessionForChat(chatId)
     if (sessionId === undefined) return { unmapped: true }
     const row = this.groups.entryForSession(sessionId)
@@ -418,6 +454,9 @@ class Bridge {
   }
 
   bindSession(sessionId, chatId, name) {
+    // Writing over an unreadable or unknown-version table would overwrite the
+    // user's entire mapping with a fresh one-entry table.
+    if (this.refuseGroupRouting === true) return { ok: false, error: 'groups-unusable' }
     this.groups.bind(sessionId, chatId, name)
     if (this.persistGroups()) return { ok: true, sessionId, chatId }
     return { ok: false, error: 'persist-failed' }
@@ -436,7 +475,7 @@ class Bridge {
     }
   }
 
-  async deliver({ sessionId, text }) {
+  async deliver({ sessionId, text, senderOpenId, chatId }) {
     const result = await this.ctx.sessionController.resolveAgent(sessionId)
     if (result.error !== undefined) {
       const code = codeOf(result.error)
@@ -447,7 +486,11 @@ class Bridge {
       return { ok: false, error: 'route-mismatch' }
     }
     const { createUserMessage } = await this.llm()
-    const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
+    // The provenance line is added HERE, after the user's text and before it is
+    // wrapped, so a group message can never be mistaken for something the user
+    // typed at the keyboard — and nothing the user types can forge it.
+    const body = `[飞书群消息 ${String(senderOpenId ?? 'unknown')} @ ${String(chatId ?? 'unknown')}]\n${text}`
+    const message = createUserMessage({ content: [{ type: 'text', text: body }], source: { kind: 'user' } })
     this.ctx.agents.withoutInitiator(() => agent.followup(message))
     log('deliver-accepted', { sessionId })
     let flushed = false
@@ -516,6 +559,10 @@ class Bridge {
   // ---- persistence
 
   persistGroups() {
+    if (this.refuseGroupRouting === true) {
+      log('groups-persist-refused', { kind: this.groups.loadedAs })
+      return false
+    }
     try {
       this.groups.persist()
       return true

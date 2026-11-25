@@ -84,7 +84,6 @@ function loadConfig() {
     cardPatchMinIntervalMs: Number(parsed.card_patch_min_interval_ms ?? 3000),
     quotaWarn: Number(parsed.quota_warn ?? 8000),
     seenMax: Number(parsed.seen_max ?? 2000),
-    paused: parsed.paused === true,
   }
 }
 
@@ -583,6 +582,13 @@ class Relay {
       return
     }
     const routed = await this.channel.request('resolveChat', { chatId: event.chatId })
+    if (routed.unusable === true) {
+      // A damaged table is refused, never patched over: rerouting from a stale
+      // copy puts one session's words into another session's transcript.
+      await this.sendNotice({ chatId: event.chatId, text: '群映射表损坏了，桥现在拒绝路由。把 groups.json.bak 恢复成 groups.json 再重启 DSH。' })
+      log('groups-unusable', { detail: routed.detail })
+      return
+    }
     if (routed.unmapped === true) {
       await this.hintOnce(event.chatId, '这个群还没接到 DSH 会话。私聊我发 `/bind <会话名>` 绑定一个。')
       return
@@ -618,6 +624,7 @@ class Relay {
     try {
       await this.channel.request('deliver', {
         sessionId, text, messageId: event.messageId, chatId: event.chatId, atMs: event.createTimeMs,
+        senderOpenId: event.senderOpenId,
       })
       log('deliver-accepted', { sessionId, messageId: event.messageId })
     } catch (error) {

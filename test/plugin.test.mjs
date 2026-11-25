@@ -28,12 +28,16 @@ const CONFIG = {
 /** A fake `ctx` with just enough shape for the handlers under test. */
 function fakeCtx(options = {}) {
   const calls = { followup: [], steer: [], flushed: [], cancelled: [] }
+  /** Workspace bases this fake ctx reports; tests push to it after the bridge owns its state dir. */
+  const workspacePaths = []
   const agents = new Map()
   const ctx = {
     calls,
+    workspacePaths,
     get(key) {
       if (key === 'profileContext') return { installAnchor: root }
       if (key === 'sessionTitle') return { get: (session) => ({ title: session.__title }), rename: (session, title) => { session.__title = title } }
+      if (key === 'workspaceRegistry') return { list: () => ctx.workspacePaths.map((workspacePath) => ({ path: workspacePath })) }
       return undefined
     },
     sessionController: {
@@ -128,13 +132,15 @@ test('deliver: success goes through withoutInitiator, and flush is reported sepa
   ctx.addAgent('sess-a', { title: '统筹' })
   const bridge = makeBridge(ctx)
   bridge.groups.bind('sess-a', 'oc_1', 'DSH · 统筹')
-  const result = await bridge.deliver({ sessionId: 'sess-a', text: '你好' })
+  const result = await bridge.deliver({ sessionId: 'sess-a', text: '你好', senderOpenId: 'ou_owner', chatId: 'oc_1' })
   assert.equal(result.ok, true)
   assert.equal(result.sessionName, 'DSH · 统筹')
   assert.equal(result.flushed, false, 'accepted is not the same fact as persisted')
   assert.equal(ctx.calls.withoutInitiator, 1)
   assert.equal(ctx.calls.followup.length, 1)
-  assert.equal(ctx.calls.followup[0].message.content[0].text, '你好')
+  const delivered = ctx.calls.followup[0].message.content[0].text
+  assert.match(delivered, /^\[飞书群消息 /, 'every group message carries a provenance line the user cannot forge')
+  assert.ok(delivered.endsWith('你好'))
   assert.deepEqual(ctx.calls.followup[0].message.source, { kind: 'user' })
 })
 
@@ -377,22 +383,30 @@ test('reconcile: a surviving card is expired by message id, not reposted and not
   assert.deepEqual(bridge.cardsFile, {}, 'the stale entry is dropped so the next turn starts a fresh card')
 })
 
-test('files: a presented file is forwarded into the group, and a missing one is only logged', () => {
+test('files: a presented file inside the workspace is forwarded; outside is refused', () => {
   const ctx = fakeCtx()
   ctx.addAgent('sess-a')
   const bridge = makeBridge(ctx)
+  ctx.workspacePaths.push(bridge.state.root)
   bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
   const sent = []
   bridge.channel = { closed: false, notify: (name, data) => sent.push({ name, data }) }
-  const real = path.join(process.env.FEISHU_BRIDGE_STATE, 'artifact.txt')
+  const real = path.join(bridge.state.root, 'artifact.txt')
   fs.writeFileSync(real, 'hello', 'utf8')
+  const outside = path.join(path.dirname(bridge.state.root), 'outside-artifact.txt')
+  fs.writeFileSync(outside, 'secret', 'utf8')
   bridge.onSessionEvent(ctx.agents.get('sess-a').session, {
     type: 'tool/call',
-    data: { turn: 1, step: 1, callId: 'c1', name: 'present', arguments: JSON.stringify({ files: [{ path: real }, { path: path.join(process.env.FEISHU_BRIDGE_STATE, 'nope.txt') }] }) },
+    data: { turn: 1, step: 1, callId: 'c1', name: 'present', arguments: JSON.stringify({ files: [{ path: real }, { path: path.join(bridge.state.root, 'nope.txt') }, { path: outside }] }) },
   })
   const forwards = sent.filter((item) => item.name === 'file/send')
-  assert.equal(forwards.length, 1, 'only a file that exists is forwarded')
+  assert.equal(forwards.length, 1, 'only the in-workspace file is forwarded')
   assert.equal(forwards[0].data.filePath, real)
+  const denials = sent.filter((item) => item.name === 'notice')
+  assert.equal(denials.length, 2, 'the missing file and the out-of-workspace file each get one sentence')
+  assert.ok(denials.some((item) => item.data.text.includes('工作区')), 'the outside file is refused as out-of-workspace')
+  assert.ok(denials.some((item) => item.data.text.includes('找不到')), 'a missing file gets its own sentence')
+  assert.equal(forwards.some((item) => item.data.filePath === outside), false, 'the outside file never reaches the channel')
 })
 
 test('files: a malformed present payload does not become a crash', () => {
@@ -421,4 +435,18 @@ test('announce: one hello per bound chat, and never twice', async () => {
   assert.equal(hellos.length, 2)
   assert.match(hellos[0].data.text, /桥已上线/)
   assert.match(hellos[0].data.text, /DSH · A/)
+})
+
+test('groups: an unusable table refuses routing and refuses to be overwritten by a bind', () => {
+  const ctx = fakeCtx()
+  const bridge = makeBridge(ctx)
+  fs.writeFileSync(bridge.state.groups, '{"version":1,"groups":{', 'utf8')
+  bridge.groups.load()
+  bridge.refuseGroupRouting = bridge.groups.unusable
+  assert.equal(bridge.refuseGroupRouting, true)
+  assert.equal(bridge.resolveChat('oc_1').unusable, true, 'routing is refused, not guessed')
+  const bound = bridge.bindSession('sess-a', 'oc_1', 'DSH · A')
+  assert.equal(bound.ok, false)
+  assert.equal(bound.error, 'groups-unusable', 'a bind must not overwrite the damaged table')
+  assert.equal(bridge.persistGroups(), false)
 })
