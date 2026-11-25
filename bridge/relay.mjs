@@ -1,0 +1,1067 @@
+#!/usr/bin/env node
+// The Feishu half of the bridge: the only process that talks to Feishu.
+//
+// It holds no DSH authority — every session operation is a request on the NDJSON
+// channel to the Host plugin, which owns `ctx`. That split is what lets the
+// outbound side live outside the Host process without inventing a token.
+//
+// Invariants this file exists to keep:
+//  * a long-connection event is acknowledged fast; the dedupe record is written
+//    to disk before any slow work starts, so a Feishu retry cannot double-deliver
+//    and a crash cannot silently swallow the user's message;
+//  * the only inbound routing key is the chat id;
+//  * the progress card is patched in place, never re-sent.
+import fs from 'node:fs'
+import path from 'node:path'
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+
+import { createReader, encode } from '../lib/ndjson.js'
+import { SeenStore } from '../lib/seen.js'
+import { files } from '../lib/paths.js'
+import { progressCard, questionCard, noticeCard, serialize, splitForText, truncateBytes, TEXT_BYTE_LIMIT } from '../lib/cards.js'
+import { ChatRateLimiter } from '../lib/ratelimit.js'
+import { parseInbound, parseAnswerText, applyClick } from '../lib/commands.js'
+import { createFeishu, normalizeInbound, normalizeCardAction } from './feishu.mjs'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const EXIT_CONFIG = 2
+const EXIT_AUTH = 3
+/** Feishu's upload ceiling for `im/v1/files`; checked before the call, not after. */
+const MAX_UPLOAD_BYTES = 30 * 1024 * 1024
+/** How much of an oversized result still travels as readable text beside the file. */
+const RESULT_FILE_PREVIEW_BYTES = 20 * 1024
+
+const flags = new Map(process.argv.slice(2).map((raw) => {
+  const [key, value] = raw.split('=')
+  return [key.replace(/^--/, ''), value ?? 'true']
+}))
+
+function log(event, detail = {}) {
+  process.stderr.write(`${JSON.stringify({ at: new Date().toISOString(), side: 'relay', event, ...detail })}\n`)
+}
+
+function fail(code, reason, detail = {}) {
+  log('fatal', { reason, ...detail })
+  process.exit(code)
+}
+
+/** A size a human can act on, used in refusal messages. */
+function formatSize(bytes) {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${bytes} B`
+}
+
+// ---------------------------------------------------------------- configuration
+
+function loadConfig() {
+  const target = process.env.FEISHU_BRIDGE_CONFIG ?? files().config
+  let raw
+  try {
+    raw = fs.readFileSync(target, 'utf8')
+  } catch {
+    fail(EXIT_CONFIG, 'config-missing', { path: target })
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(raw)
+  } catch (error) {
+    fail(EXIT_CONFIG, 'config-invalid', { path: target, detail: String(error && error.message) })
+  }
+  const appId = parsed.app_id
+  const appSecret = parsed.app_secret
+  if (typeof appId !== 'string' || appId === '' || typeof appSecret !== 'string' || appSecret === '') {
+    fail(EXIT_CONFIG, 'config-invalid', { path: target, detail: 'app_id / app_secret missing' })
+  }
+  const allowed = Array.isArray(parsed.allowed_open_ids) ? parsed.allowed_open_ids.filter((id) => typeof id === 'string' && id !== '') : []
+  if (allowed.length === 0) fail(EXIT_CONFIG, 'config-invalid', { path: target, detail: 'allowed_open_ids is empty' })
+  return {
+    appId,
+    appSecret,
+    allowedOpenIds: allowed,
+    ownerOpenId: typeof parsed.owner_open_id === 'string' && parsed.owner_open_id !== '' ? parsed.owner_open_id : allowed[0],
+    cardPatchMinIntervalMs: Number(parsed.card_patch_min_interval_ms ?? 3000),
+    quotaWarn: Number(parsed.quota_warn ?? 8000),
+    seenMax: Number(parsed.seen_max ?? 2000),
+    paused: parsed.paused === true,
+  }
+}
+
+// ---------------------------------------------------------------------- channel
+
+/**
+ * The NDJSON channel. One implementation for "talk to the Host plugin over my own
+ * stdio" and "talk to the mock host over a child's stdio" — the framing is
+ * identical, so the transport is exercised in both directions.
+ */
+class Channel {
+  constructor({ input, output }) {
+    this.pending = new Map()
+    this.nextId = 1
+    this.requests = new Map()
+    this.events = []
+    this.output = output
+    this.closed = false
+    this.read = createReader((frame) => this.dispatch(frame), (problem) => log('bad-frame', problem))
+    input.setEncoding('utf8')
+    input.on('data', this.read)
+    input.on('end', () => {
+      this.closed = true
+      for (const [, entry] of this.pending) entry.reject(new Error('ipc-closed'))
+      this.pending.clear()
+    })
+  }
+
+  onRequest(handler) {
+    this.requests.set(handler.name, handler.fn)
+  }
+
+  onEvent(handler) {
+    this.events.push(handler)
+  }
+
+  dispatch(frame) {
+    if (frame.t === 'test') {
+      // Debug hook: lets a driver inject an inbound event or ask the Host stub to
+      // act, without opening a port or adding a second control channel.
+      this.onTest?.(frame)
+      return
+    }
+    if (frame.t === 'res') {
+      const entry = this.pending.get(frame.id)
+      if (entry === undefined) return
+      this.pending.delete(frame.id)
+      clearTimeout(entry.timer)
+      if (frame.ok === true) entry.resolve(frame.result)
+      else entry.reject(new Error(String(frame.error ?? 'ipc-error')))
+      return
+    }
+    if (frame.t === 'evt') {
+      for (const handler of this.events) {
+        try {
+          handler(frame.name, frame.data ?? {})
+        } catch (error) {
+          log('event-handler-failed', { name: frame.name, detail: String(error && error.message) })
+        }
+      }
+      return
+    }
+    if (frame.t === 'req') {
+      const handler = this.requests.get(frame.method)
+      if (handler === undefined) {
+        this.write({ t: 'res', id: frame.id, ok: false, error: 'unsupported-method' })
+        return
+      }
+      Promise.resolve()
+        .then(() => handler(frame.params ?? {}))
+        .then((result) => this.write({ t: 'res', id: frame.id, ok: true, result }))
+        .catch((error) => this.write({ t: 'res', id: frame.id, ok: false, error: String(error && error.message) }))
+    }
+  }
+
+  write(frame) {
+    if (this.closed) return
+    this.output.write(encode(frame))
+  }
+
+  /**
+   * Send one request and await its answer.
+   * @param {string} method protocol method name.
+   * @param {object} params payload.
+   * @param {number} [timeoutMs] answer window; a timeout is an UNKNOWN outcome, never "failed".
+   */
+  request(method, params = {}, timeoutMs = 15000) {
+    const id = this.nextId++
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new Error('ipc-timeout'))
+      }, timeoutMs)
+      this.pending.set(id, { resolve, reject, timer })
+      this.write({ t: 'req', id, method, params })
+    })
+  }
+
+  notify(name, data = {}) {
+    this.write({ t: 'evt', name, data })
+  }
+}
+
+// ------------------------------------------------------------------- the bridge
+
+class Relay {
+  constructor({ config, feishu, channel }) {
+    this.config = config
+    this.feishu = feishu
+    this.channel = channel
+    this.allowed = new Set(config.allowedOpenIds)
+    const state = files()
+    this.seen = new SeenStore(state.seen, { maxEntries: config.seenMax })
+    // sessionId -> { messageId, card, lastPatchAt, timer, dirty }
+    this.cards = new Map()
+    // rid -> { sessionId, questions, chatId, messageId, clicks, settle }
+    this.questions = new Map()
+    // chatId -> last timestamp a non-routing hint was sent (one per 10 minutes)
+    this.hints = new Map()
+    this.usage = { calls: 0 }
+    this.staleDropped = 0
+    this.stopping = false
+    // New messages and patches share ONE budget per chat: the ceiling is 5 QPS
+    // per conversation, not per endpoint.
+    this.limiter = new ChatRateLimiter({ qps: 4 })
+    // Where debug-hook replies go. With a real plugin the channel's output IS
+    // our stdout; with a mock host it is that child's stdin, so the override in
+    // main() points this at our own stdout instead.
+    this.control = (frame) => this.channel.write(frame)
+  }
+
+  async start() {
+    const loaded = this.seen.load()
+    if (this.seen.corrupt) {
+      log('state-corrupt', { file: 'seen.json', detail: this.seen.loadDetail, policy: 'treat unknown ids as new' })
+    } else {
+      log('state-loaded', { file: 'seen.json', kind: loaded, entries: this.seen.size })
+    }
+
+    for (const [name, fn] of Object.entries(this.outboundHandlers())) {
+      this.channel.onRequest({ name, fn })
+    }
+    this.channel.onEvent((name, data) => this.onHostEvent(name, data))
+    this.channel.onTest = (frame) => this.handleTest(frame)
+
+    this.feishu.__setListeners?.({
+      onMessage: (data) => this.onInbound(data),
+      onCardAction: (data) => this.onCardAction(data),
+    })
+    await this.feishu.start()
+    log('ready', { feishu: this.feishu.mode, allowed: this.allowed.size })
+    if (this.feishu.mode === 'mock') log('MOCK-MODE', { note: '假飞书：没有真的连飞书，发出的消息只在本地记录' })
+  }
+
+  // ---- plugin -> relay requests
+
+  outboundHandlers() {
+    return {
+      sendText: async ({ chatId, text }) => {
+        this.count('sendText')
+        return this.feishu.sendText(chatId, text)
+      },
+      sendCard: async ({ chatId, card }) => {
+        this.count('sendCard')
+        return this.feishu.sendCard(chatId, card)
+      },
+      patchCard: async ({ messageId, card }) => {
+        this.count('patchCard')
+        await this.feishu.patchCard(messageId, card)
+        return { ok: true }
+      },
+      createChat: async ({ name, ownerOpenId }) => {
+        this.count('createChat')
+        return this.feishu.createChat({ name, ownerOpenId: ownerOpenId ?? this.config.ownerOpenId })
+      },
+      listChats: async () => {
+        this.count('listChats')
+        return this.feishu.listChats()
+      },
+      chatAlive: async ({ chatId }) => ({ alive: await this.feishu.chatAlive(chatId) }),
+      downloadResource: async ({ messageId, fileKey, type, name }) => {
+        this.count('downloadResource')
+        const result = await this.feishu.downloadResource({ messageId, fileKey, type, name })
+        if (result.buffer !== undefined) {
+          const dir = files().inbox
+          fs.mkdirSync(dir, { recursive: true })
+          const target = path.join(dir, `${messageId}_${String(name).replace(/[^\w.-]/g, '_')}`)
+          fs.writeFileSync(target, result.buffer)
+          return { path: target }
+        }
+        return { path: result.path }
+      },
+      sendFile: async ({ chatId, filePath, name }) => {
+        this.count('sendFile')
+        return this.feishu.sendFile(chatId, filePath, name)
+      },
+      usage: async () => ({ ...this.usage, warnAt: this.config.quotaWarn }),
+    }
+  }
+
+  count(kind) {
+    this.usage.calls += 1
+    this.usage[kind] = (this.usage[kind] ?? 0) + 1
+  }
+
+  // ---- plugin -> relay events
+
+  // ---- debug hook
+
+  handleTest(frame) {
+    const payload = frame.payload ?? {}
+    if (frame.name === 'feishu-message') {
+      this.feishu.inject({ event: 'im.message.receive_v1', value: payload })
+      return
+    }
+    if (frame.name === 'feishu-card') {
+      this.feishu.inject({ event: 'card.action.trigger', value: payload })
+      return
+    }
+    if (frame.name === 'host') {
+      this.channel.write({ t: 'test', name: payload.name, payload: payload.payload })
+      return
+    }
+    if (frame.name === 'result') {
+      // Drive the result path directly: an oversized answer must become a file,
+      // and that is cheaper to assert here than to fake a 200 KB model reply.
+      void this.sendResult({
+        sessionId: payload.sessionId ?? 'sess-tongchou',
+        chatId: payload.chatId,
+        text: 'A'.repeat(Number(payload.bytes ?? 200_000)),
+      })
+      return
+    }
+    if (frame.name === 'state') {
+      this.control({
+        t: 'evt',
+        name: 'test/state',
+        data: {
+          cards: [...this.cards.entries()].map(([sessionId, entry]) => ({
+            sessionId, messageId: entry.messageId, patches: entry.lastPatchAt, dirty: entry.dirty,
+          })),
+          questions: [...this.questions.keys()],
+          seen: this.seen.size,
+          usage: this.usage,
+        },
+      })
+    }
+  }
+
+  onHostEvent(name, data) {
+    if (name === 'card/update') void this.applyCardUpdate(data)
+    else if (name === 'result') void this.sendResult(data)
+    else if (name === 'notice') void this.sendNotice(data)
+    else if (name === 'question/request') void this.openQuestion(data)
+    else if (name === 'approval/autoallowed') void this.traceApproval(data)
+    else if (name === 'question/closed') void this.closeQuestion(data)
+    else if (name === 'card/resume') void this.resumeCard(data)
+    else if (name === 'card/expire') void this.expireCard(data)
+    else if (name === 'file/send') void this.sendFileToChat(data)
+    else log('unknown-event', { name })
+  }
+
+  /**
+   * Adopt a progress card that survived a bridge restart instead of posting a new
+   * one: the same message id keeps the group from filling with half-finished cards.
+   */
+  async resumeCard({ sessionId, chatId, messageId, note }) {
+    if (typeof messageId !== 'string' || messageId === '') return
+    const entry = this.cards.get(sessionId) ?? { messageId, lastPatchAt: 0, dirty: false }
+    entry.messageId = messageId
+    entry.chatId = chatId ?? entry.chatId
+    entry.card = {
+      state: 'idle',
+      title: '已重连',
+      summary: String(note ?? '（桥重启过）'),
+      lines: [],
+      panels: [],
+      footer: '等这个会话下一次动作就会继续更新',
+    }
+    entry.dirty = true
+    this.cards.set(sessionId, entry)
+    await this.flushPatch(sessionId)
+    log('card-resumed', { sessionId, messageId })
+  }
+
+  /**
+   * Close a card that will never be updated again.
+   *
+   * A card left saying "运行中" after a restart is worse than no card: the user
+   * reads it as an in-flight job and waits. The entry is dropped, so the session's
+   * next turn starts a fresh card instead of resurrecting this one.
+   */
+  async expireCard({ sessionId, chatId, messageId }) {
+    this.cards.delete(sessionId)
+    if (typeof messageId !== 'string' || messageId === '') return
+    try {
+      await this.patchCardQuiet(messageId, noticeCard({
+        title: '这张卡已失效',
+        body: '桥在它运行期间重启过，所以这张卡不会再更新了。这个会话下次动起来会新开一张。',
+        state: 'idle',
+      }))
+      log('card-expired', { sessionId, messageId, chatId })
+    } catch (error) {
+      log('card-expire-failed', { sessionId, detail: String(error && error.message) })
+    }
+  }
+
+  /** Send one file into a chat (the agent's `present` output, or an oversized result). */
+  async sendFileToChat({ sessionId, chatId, filePath, name }) {
+    const target = chatId ?? this.cards.get(sessionId)?.chatId
+    if (target === undefined) {
+      log('file-no-chat', { sessionId, filePath })
+      return
+    }
+    try {
+      const stat = fs.statSync(filePath)
+      if (stat.size > MAX_UPLOAD_BYTES) {
+        await this.sendNotice({ chatId: target, text: `这个文件 ${formatSize(stat.size)}，超过飞书 30 MB 上限，没发。` })
+        return
+      }
+      await this.limiter.take(target)
+      this.count('sendFile')
+      await this.feishu.sendFile(target, filePath, name ?? path.basename(filePath))
+      log('file-sent', { sessionId, filePath, bytes: stat.size })
+    } catch (error) {
+      log('file-send-failed', { sessionId, filePath, detail: String(error && error.message) })
+      await this.sendNotice({ chatId: target, text: `文件没发出去：${String(error && error.message)}` })
+    }
+  }
+
+  async applyCardUpdate(data) {
+    const { sessionId, card, final } = data
+    const entry = this.cards.get(sessionId) ?? { messageId: undefined, card: undefined, lastPatchAt: 0, timer: undefined, dirty: false, chatId: data.chatId }
+    entry.card = card
+    entry.chatId = data.chatId ?? entry.chatId
+    this.cards.set(sessionId, entry)
+    if (entry.messageId === undefined) {
+      const built = progressCard(card)
+      const sent = await this.feishu.sendCard(entry.chatId, built)
+      entry.messageId = sent.messageId
+      entry.lastPatchAt = Date.now()
+      this.count('sendCard')
+      log('card-created', { sessionId, messageId: entry.messageId })
+      this.channel.notify('card/message', { sessionId, messageId: entry.messageId, chatId: entry.chatId })
+      return
+    }
+    this.schedulePatch(sessionId, final === true)
+  }
+
+  schedulePatch(sessionId, immediate) {
+    const entry = this.cards.get(sessionId)
+    if (entry === undefined || entry.messageId === undefined) return
+    const interval = this.config.cardPatchMinIntervalMs
+    const wait = immediate ? 0 : Math.max(0, interval - (Date.now() - entry.lastPatchAt))
+    entry.dirty = true
+    if (entry.timer !== undefined) {
+      if (!immediate) return
+      clearTimeout(entry.timer)
+    }
+    entry.timer = setTimeout(() => {
+      entry.timer = undefined
+      void this.flushPatch(sessionId)
+    }, wait)
+  }
+
+  async flushPatch(sessionId) {
+    const entry = this.cards.get(sessionId)
+    if (entry === undefined || entry.messageId === undefined || entry.dirty !== true) return
+    entry.dirty = false
+    try {
+      await this.limiter.take(entry.chatId ?? '')
+      this.count('patchCard')
+      await this.feishu.patchCard(entry.messageId, progressCard(entry.card))
+      entry.lastPatchAt = Date.now()
+      log('card-patched', { sessionId, messageId: entry.messageId })
+    } catch (error) {
+      log('card-patch-failed', { sessionId, detail: String(error && error.message) })
+    }
+  }
+
+  async sendResult({ sessionId, text, chatId }) {
+    const target = chatId ?? this.cards.get(sessionId)?.chatId
+    if (target === undefined) {
+      log('result-no-chat', { sessionId })
+      return
+    }
+    const body = String(text ?? '')
+    if (body === '') return
+    const bytes = Buffer.byteLength(body, 'utf8')
+    if (bytes > TEXT_BYTE_LIMIT) {
+      // Over the message ceiling there is no segmentation API, so the untruncated
+      // answer travels as a file with a readable preview in front of it.
+      await this.sendLongResultAsFile({ sessionId, chatId: target, body, bytes })
+      return
+    }
+    try {
+      const chunks = splitForText(body)
+      for (const chunk of chunks) {
+        await this.limiter.take(target, { priority: true })
+        this.count('sendText')
+        await this.feishu.sendText(target, chunk)
+      }
+      if (chunks.length > 1) log('result-split', { sessionId, chunks: chunks.length })
+    } catch (error) {
+      log('result-send-failed', { sessionId, detail: String(error && error.message) })
+    }
+  }
+
+  /** Write an oversized result to `.md`, send the file, then a preview. */
+  async sendLongResultAsFile({ sessionId, chatId, body, bytes }) {
+    const dir = files().inbox
+    fs.mkdirSync(dir, { recursive: true })
+    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
+    const filePath = path.join(dir, `result-${sessionId.slice(0, 8)}-${stamp}.md`)
+    try {
+      fs.writeFileSync(filePath, body, 'utf8')
+      await this.limiter.take(chatId, { priority: true })
+      this.count('sendFile')
+      await this.feishu.sendFile(chatId, filePath, path.basename(filePath))
+      const preview = truncateBytes(body, RESULT_FILE_PREVIEW_BYTES).text
+      await this.limiter.take(chatId, { priority: true })
+      this.count('sendText')
+      await this.feishu.sendText(chatId, `这条结果 ${formatSize(bytes)}，超过飞书单条上限，已作为文件发出。下面是最前面一段：\n\n${preview}`)
+      log('result-as-file', { sessionId, bytes, path: filePath })
+    } catch (error) {
+      log('result-file-failed', { sessionId, detail: String(error && error.message) })
+      // Last resort: a truncated message beats silence.
+      const fallback = truncateBytes(body, RESULT_FILE_PREVIEW_BYTES * 4).text
+      try {
+        await this.limiter.take(chatId, { priority: true })
+        await this.feishu.sendText(chatId, `${fallback}\n\n（结果太长，文件也没发出去：${String(error && error.message)}）`)
+      } catch (inner) {
+        log('result-fallback-failed', { sessionId, detail: String(inner && inner.message) })
+      }
+    }
+  }
+
+  async sendNotice({ sessionId, text, chatId }) {
+    const target = chatId ?? this.cards.get(sessionId)?.chatId
+    if (target === undefined) return
+    try {
+      await this.limiter.take(target)
+      this.count('sendText')
+      await this.feishu.sendText(target, String(text))
+    } catch (error) {
+      log('notice-send-failed', { detail: String(error && error.message) })
+    }
+  }
+
+  async traceApproval({ sessionId, toolName, reason, chatId }) {
+    await this.sendNotice({ sessionId, chatId, text: `自动放行：${toolName ?? '工具'}${reason ? `（${reason}）` : ''}` })
+  }
+
+  // ---- inbound
+
+  onInbound(data) {
+    const event = normalizeInbound(data)
+    if (event === null) {
+      log('inbound-unusable')
+      return
+    }
+    // The whitelist sits at the event entry, so a colleague added to a bound
+    // group is refused exactly like a stranger in a private chat.
+    if (!this.allowed.has(event.senderOpenId)) {
+      log('denied', { openId: event.senderOpenId, chatId: event.chatId })
+      return
+    }
+    // Disk-first de-duplication, before anything slow can happen.
+    const verdict = this.seen.begin(event.messageId, event.createTimeMs)
+    if (verdict === 'duplicate') {
+      log('dup-dropped', { messageId: event.messageId })
+      return
+    }
+    // An event older than the retention window is a retry so late that acting on
+    // it would re-run old instructions (a second `/new`, a second `/stop`).
+    if (Date.now() - event.createTimeMs > this.seen.retentionMs) {
+      this.staleDropped += 1
+      log('stale-event-dropped', { messageId: event.messageId, ageMs: Date.now() - event.createTimeMs, total: this.staleDropped })
+      return
+    }
+    // Return immediately: the long-connection window is 3 seconds.
+    void this.dispatch(event).catch((error) => log('dispatch-failed', { messageId: event.messageId, detail: String(error && error.message) }))
+  }
+
+  async dispatch(event) {
+    if (event.unsupported === 'audio') {
+      // Explicit refusal beats a silent no-op: otherwise the user waits for an
+      // answer that will never come.
+      await this.sendNotice({ chatId: event.chatId, text: '暂不支持语音，请把内容打成文字发我。' })
+      log('audio-refused', { messageId: event.messageId })
+      return
+    }
+    const parsed = parseInbound(event.text)
+    if (parsed.kind === 'command') {
+      await this.runCommand(parsed, event)
+      return
+    }
+    const routed = await this.channel.request('resolveChat', { chatId: event.chatId })
+    if (routed.unmapped === true) {
+      await this.hintOnce(event.chatId, '这个群还没接到 DSH 会话。私聊我发 `/bind <会话名>` 绑定一个。')
+      return
+    }
+    if (routed.state === 'closed') {
+      await this.sendNotice({ chatId: event.chatId, text: '这个会话已经结束了。要接着用：`/rebind <会话名>`；要解除：`/unbind`。' })
+      return
+    }
+    // An answer to a pending question is not a prompt.
+    const answered = await this.tryAnswerText(event, routed.sessionId)
+    if (answered) return
+
+    let text = parsed.text
+    if (event.resources.length > 0) {
+      const lines = []
+      for (const resource of event.resources) {
+        try {
+          const saved = await this.channel.request('downloadResource', {
+            messageId: event.messageId, fileKey: resource.fileKey, type: resource.type, name: resource.name,
+          })
+          lines.push(describeAttachment(resource, saved.path))
+        } catch (error) {
+          lines.push(`[${resource.type} 下载失败：${String(error && error.message)}——可能缺 im:resource 权限]`)
+        }
+      }
+      text = [text, ...lines].filter((line) => line !== '').join('\n')
+    }
+    if (text.trim() === '') return
+    await this.deliver(event, routed.sessionId, text)
+  }
+
+  async deliver(event, sessionId, text) {
+    try {
+      await this.channel.request('deliver', {
+        sessionId, text, messageId: event.messageId, chatId: event.chatId, atMs: event.createTimeMs,
+      })
+      log('deliver-accepted', { sessionId, messageId: event.messageId })
+    } catch (error) {
+      const code = String(error && error.message)
+      if (code === 'ipc-timeout') {
+        // Unknown, not failed: ask the Host whether the words actually landed.
+        try {
+          const probe = await this.channel.request('probeDeliver', { sessionId, text })
+          if (probe.present === true) {
+            log('deliver-confirmed-late', { sessionId, messageId: event.messageId })
+            return
+          }
+        } catch { /* fall through to the honest report */ }
+        log('deliver-lost', { sessionId, messageId: event.messageId })
+        await this.sendNotice({ chatId: event.chatId, text: '这条没送进去（桥没在 15 秒内应答）。请重发一次。' })
+        return
+      }
+      log('deliver-rejected', { sessionId, messageId: event.messageId, code })
+      await this.sendNotice({ chatId: event.chatId, text: `投递失败：${code}` })
+    }
+  }
+
+  async hintOnce(chatId, text) {
+    const last = this.hints.get(chatId) ?? 0
+    if (Date.now() - last < 10 * 60 * 1000) return
+    this.hints.set(chatId, Date.now())
+    await this.sendNotice({ chatId, text })
+  }
+
+  // ---- questions
+
+  async openQuestion({ rid, sessionId, questions, chatId, sessionName }) {
+    const target = chatId ?? this.cards.get(sessionId)?.chatId
+    if (target === undefined) {
+      log('question-no-chat', { rid, sessionId })
+      return
+    }
+    const card = questionCard({ rid, sessionName: sessionName ?? sessionId, questions })
+    const sent = await this.feishu.sendCard(target, card)
+    this.count('sendCard')
+    this.questions.set(rid, { sessionId, questions, chatId: target, messageId: sent.messageId, clicks: new Map(), freeText: new Map(), answered: false })
+    log('question-opened', { rid, sessionId, questions: questions.length, messageId: sent.messageId })
+  }
+
+  async closeQuestion({ rid, reason }) {
+    const pending = this.questions.get(rid)
+    if (pending === undefined) return
+    this.questions.delete(rid)
+    try {
+      await this.feishu.patchCard(pending.messageId, noticeCard({
+        title: '问题已关闭',
+        body: reason === 'answered' ? '已按你的回答继续。' : '这个问题已失效（桥或 DSH 重启过），需要时请让会话重新提问。',
+        state: 'idle',
+      }))
+      this.count('patchCard')
+    } catch (error) {
+      log('question-close-patch-failed', { rid, detail: String(error && error.message) })
+    }
+  }
+
+  /** Route a typed answer to the one pending question of this session. */
+  async tryAnswerText(event, sessionId) {
+    const candidates = [...this.questions.entries()].filter(([, pending]) => pending.sessionId === sessionId && pending.answered === false)
+    if (candidates.length === 0) return false
+    if (candidates.length > 1) {
+      await this.sendNotice({ chatId: event.chatId, text: `这个会话有 ${candidates.length} 个待答问题，请直接点卡片上的按钮。` })
+      return true
+    }
+    const [rid, pending] = candidates[0]
+    const parsed = parseAnswerText(event.text, pending.questions)
+    if (!parsed.ok) {
+      await this.sendNotice({ chatId: event.chatId, text: `没看懂这个回答（${parsed.reason}）。用 \`1.1\` 选第一题第一项，多选用 \`1.1+1.3\`，自由回答用 \`#1 内容\`。` })
+      return true
+    }
+    await this.settleQuestion(rid, parsed.answers)
+    return true
+  }
+
+  async settleQuestion(rid, answers) {
+    const pending = this.questions.get(rid)
+    if (pending === undefined) return { ok: false, reason: 'unknown-rid' }
+    if (pending.answered === true) return { ok: false, reason: 'already-answered' }
+    pending.answered = true
+    try {
+      const result = await this.channel.request('answerQuestion', { rid, answers })
+      if (result.ok !== true) {
+        pending.answered = false
+        log('question-answer-refused', { rid, error: result.error })
+        return { ok: false, reason: result.error }
+      }
+      await this.closeQuestion({ rid, reason: 'answered' })
+      log('question-answered', { rid })
+      return { ok: true }
+    } catch (error) {
+      pending.answered = false
+      log('question-answer-failed', { rid, detail: String(error && error.message) })
+      return { ok: false, reason: String(error && error.message) }
+    }
+  }
+
+  onCardAction(data) {
+    const action = normalizeCardAction(data)
+    if (!this.allowed.has(action.openId)) {
+      log('denied', { openId: action.openId, via: 'card' })
+      return
+    }
+    const value = action.value
+    if (value === null || typeof value !== 'object') return
+    // The callback window is 3 seconds and Feishu does NOT retry past it, so the
+    // response goes out first; every await happens after this handler returns.
+    if (value.k === 'uq-pick' || value.k === 'uq-submit' || value.k === 'uq' || value.k === 'uqs') {
+      const formValue = action.formValue
+      void this.handleQuestionClick(action, value, formValue).catch((error) => log('click-failed', { detail: String(error && error.message) }))
+    }
+  }
+
+  async handleQuestionClick(action, value, formValue) {
+    const pending = this.questions.get(value.rid)
+    if (pending === undefined || pending.answered === true) {
+      // Unknown or settled rid: never throw inside the callback window.
+      await this.patchCardQuiet(pending?.messageId ?? action.messageId, noticeCard({ title: '这条已失效', body: '这个问题已经处理过，或桥重启过。', state: 'idle' }))
+      return
+    }
+    const question = pending.questions.find((item) => item.id === value.qid)
+    if (question === undefined) log('uq-unknown-qid', { rid: value.rid, qid: value.qid })
+    const optionCount = Array.isArray(question?.options) ? question.options.length : 0
+    const index = pending.questions.indexOf(question)
+
+    if (value.k === 'uq-pick') {
+      // Single-select: one click is the whole answer for this question.
+      pending.clicks.set(String(value.qid), Array.isArray(value.sel) ? value.sel : [])
+    } else if (value.k === 'uq-submit' || value.k === 'uqs') {
+      // Multi-select arrives as a whole form: opt_<qIndex>_<slot> → true/false,
+      // plus an optional free-text field.
+      const picked = []
+      for (let slot = 0; slot < optionCount; slot += 1) {
+        const key = `opt_${index}_${slot}`
+        const raw = formValue?.[key]
+        if (raw === true || raw === 'true') picked.push(question.options[slot].label)
+      }
+      const free = String(formValue?.[`free_${index}`] ?? '').trim()
+      if (picked.length > 0) pending.clicks.set(String(value.qid), picked)
+      if (free !== '') pending.freeText.set(String(value.qid), free)
+      if (picked.length === 0 && free === '') {
+        await this.sendNotice({ chatId: pending.chatId, text: '这道题还没勾选项，也没写自由回答。' })
+        return
+      }
+    } else {
+      pending.clicks = applyClick(pending.clicks, { qid: String(value.qid), sel: Array.isArray(value.sel) ? value.sel : [], toggle: value.toggle === true })
+    }
+
+    const remaining = pending.questions.filter((item) => (pending.clicks.get(item.id) ?? []).length === 0 && (pending.freeText.get(item.id) ?? '') === '')
+    if (remaining.length > 0) {
+      await this.sendNotice({ chatId: pending.chatId, text: `还有 ${remaining.length} 题没答：${remaining.map((item) => item.question).join('；')}` })
+      return
+    }
+    const answers = pending.questions.map((item) => {
+      const selected = pending.clicks.get(item.id) ?? []
+      const custom = pending.freeText.get(item.id)
+      return custom === undefined ? { id: item.id, selected } : { id: item.id, selected, custom }
+    })
+    await this.settleQuestion(value.rid, answers)
+  }
+
+  async patchCardQuiet(messageId, card) {
+    if (typeof messageId !== 'string' || messageId === '') return
+    try {
+      await this.feishu.patchCard(messageId, card)
+      this.count('patchCard')
+    } catch (error) {
+      log('patch-quiet-failed', { messageId, detail: String(error && error.message) })
+    }
+  }
+
+  // ---- commands
+
+  async runCommand(parsed, event) {
+    switch (parsed.name) {
+      case '/help': return this.sendNotice({ chatId: event.chatId, text: helpText() })
+      case '/bind': return this.commandBind(parsed.args, event)
+      case '/rebind': return this.commandRebind(parsed.args, event)
+      case '/unbind': return this.commandUnbind(event)
+      case '/list': return this.commandList(event)
+      case '/new': return this.commandNew(parsed.args, event)
+      case '/stop': return this.commandStop(event)
+      case '/rename': return this.commandRename(parsed.args, event)
+      case '/status': return this.commandStatus(event)
+      case '/steer': return this.commandSteer(parsed.args, event)
+      case '/diag': return this.commandDiag(event)
+      default: return this.sendNotice({ chatId: event.chatId, text: helpText() })
+    }
+  }
+
+  async sessionChoices(query) {
+    const { sessions } = await this.channel.request('listSessions', {})
+    const needle = String(query ?? '').trim()
+    if (needle === '') return { sessions, match: undefined }
+    const exact = sessions.filter((session) => session.title === needle)
+    if (exact.length === 1) return { sessions, match: exact[0] }
+    const prefixed = sessions.filter((session) => session.sessionId.startsWith(needle))
+    if (prefixed.length === 1) return { sessions, match: prefixed[0] }
+    const fuzzy = sessions.filter((session) => session.title.includes(needle))
+    if (fuzzy.length === 1) return { sessions, match: fuzzy[0] }
+    return { sessions, match: undefined, ambiguous: fuzzy.length > 1 ? fuzzy : undefined }
+  }
+
+  async commandBind(args, event) {
+    const { sessions, match, ambiguous } = await this.sessionChoices(args)
+    if (match === undefined) {
+      if (ambiguous !== undefined) {
+        await this.sendNotice({ chatId: event.chatId, text: `匹配到 ${ambiguous.length} 个会话，说得更具体一点：\n${ambiguous.map((session) => `- ${session.title}（${session.sessionId.slice(0, 8)}）`).join('\n')}` })
+        return
+      }
+      await this.sendNotice({ chatId: event.chatId, text: `没找到这个会话。可用的有：\n${sessions.map((session) => `- ${session.title}（${session.sessionId.slice(0, 8)}）`).join('\n')}` })
+      return
+    }
+    const bindings = await this.channel.request('listBindings', {})
+    const existing = (bindings.bindings ?? []).find((item) => item.sessionId === match.sessionId)
+    if (existing !== undefined) {
+      const alive = await this.feishu.chatAlive(existing.chatId)
+      if (alive) {
+        await this.sendNotice({ chatId: event.chatId, text: `「${match.title}」已经绑在群 ${existing.name}（${existing.chatId}）上了。` })
+        return
+      }
+    }
+    const chat = await this.feishu.createChat({ name: `DSH · ${match.title}`, ownerOpenId: this.config.ownerOpenId })
+    this.count('createChat')
+    await this.channel.request('bindSession', { sessionId: match.sessionId, chatId: chat.chatId, name: `DSH · ${match.title}` })
+    await this.sendNotice({ chatId: event.chatId, text: `${chat.reused ? '已复用' : '已建'}群「DSH · ${match.title}」。到那个群里说话就行。` })
+    await this.feishu.sendText(chat.chatId, `这个群接的是 DSH 会话「${match.title}」。直接发指令即可；/help 看命令。`)
+    log('bound', { sessionId: match.sessionId, chatId: chat.chatId, reused: chat.reused === true })
+  }
+
+  async commandRebind(args, event) {
+    const routed = await this.channel.request('resolveChat', { chatId: event.chatId })
+    if (routed.unmapped === true) {
+      await this.sendNotice({ chatId: event.chatId, text: '这个群还没绑过会话，用 `/bind`。' })
+      return
+    }
+    const { match, sessions, ambiguous } = await this.sessionChoices(args)
+    if (match === undefined) {
+      await this.sendNotice({ chatId: event.chatId, text: `没找到唯一匹配的会话。\n${(ambiguous ?? sessions).map((session) => `- ${session.title}（${session.sessionId.slice(0, 8)}）`).join('\n')}` })
+      return
+    }
+    await this.channel.request('bindSession', { sessionId: match.sessionId, chatId: event.chatId, name: `DSH · ${match.title}` })
+    await this.sendNotice({ chatId: event.chatId, text: `这个群已改绑到「${match.title}」。` })
+  }
+
+  async commandUnbind(event) {
+    const routed = await this.channel.request('resolveChat', { chatId: event.chatId })
+    if (routed.unmapped === true) {
+      await this.sendNotice({ chatId: event.chatId, text: '这个群本来就没绑。' })
+      return
+    }
+    await this.channel.request('unbindSession', { sessionId: routed.sessionId })
+    await this.sendNotice({ chatId: event.chatId, text: `已解除「${routed.sessionName}」的绑定。群留着，历史和群里的文件都还在。` })
+  }
+
+  async commandList(event) {
+    const { sessions } = await this.channel.request('listSessions', {})
+    const bindings = await this.channel.request('listBindings', {})
+    const bound = new Map((bindings.bindings ?? []).map((item) => [item.sessionId, item]))
+    const lines = sessions.map((session) => {
+      const hit = bound.get(session.sessionId)
+      const mark = hit === undefined ? '—' : (hit.state === 'closed' ? '群(已结束)' : '群')
+      return `- ${session.title}（${session.sessionId.slice(0, 8)}）· ${mark}`
+    })
+    await this.sendNotice({ chatId: event.chatId, text: lines.length > 0 ? `会话：\n${lines.join('\n')}\n\n把某个会话绑到群：\`/bind <标题或 id 前 8 位>\`` : '没有可见的会话。' })
+  }
+
+  async commandNew(args, event) {
+    const name = String(args ?? '').trim()
+    if (name === '') {
+      await this.sendNotice({ chatId: event.chatId, text: '用法：`/new <会话标题>`。会新建一个 DSH 会话和一个群。' })
+      return
+    }
+    const created = await this.channel.request('createSession', { title: name })
+    if (created.ok !== true) {
+      await this.sendNotice({ chatId: event.chatId, text: `建会话失败：${created.error ?? '未知原因'}` })
+      return
+    }
+    // Idempotent by name: createChat reuses an existing group of the same name.
+    const chat = await this.feishu.createChat({ name: `DSH · ${name}`, ownerOpenId: this.config.ownerOpenId })
+    this.count('createChat')
+    await this.channel.request('bindSession', { sessionId: created.sessionId, chatId: chat.chatId, name: `DSH · ${name}` })
+    await this.sendNotice({ chatId: event.chatId, text: `${chat.reused ? '已复用' : '已建'}群「DSH · ${name}」。` })
+    await this.feishu.sendText(chat.chatId, `这个群接的是新会话「${name}」。`)
+  }
+
+  async commandStop(event) {
+    const routed = await this.channel.request('resolveChat', { chatId: event.chatId })
+    if (routed.unmapped === true) {
+      await this.sendNotice({ chatId: event.chatId, text: '这个群还没绑会话。' })
+      return
+    }
+    await this.channel.request('cancel', { sessionId: routed.sessionId })
+    log('cancel-requested', { sessionId: routed.sessionId })
+    await this.sendNotice({ chatId: event.chatId, text: '已请求停止当前回合。' })
+  }
+
+  async commandRename(args, event) {
+    const name = String(args ?? '').trim()
+    if (name === '') {
+      await this.sendNotice({ chatId: event.chatId, text: '用法：`/rename <新群名>`。只改飞书群名与映射里的显示名，不改会话标题。' })
+      return
+    }
+    const routed = await this.channel.request('resolveChat', { chatId: event.chatId })
+    if (routed.unmapped === true) {
+      await this.sendNotice({ chatId: event.chatId, text: '这个群还没绑会话。' })
+      return
+    }
+    await this.channel.request('renameBinding', { sessionId: routed.sessionId, name })
+    await this.sendNotice({ chatId: event.chatId, text: `映射里的显示名改成「${name}」了。飞书群名要改请自己在群设置里改（那需要额外权限）。` })
+  }
+
+  async commandStatus(event) {
+    const routed = await this.channel.request('resolveChat', { chatId: event.chatId })
+    const usage = await this.channel.request('usage', {})
+    const card = this.cards.get(routed.sessionId ?? '')
+    const lines = [
+      `飞书连接：${this.feishu.mode === 'mock' ? 'mock（桩）' : '已连（长连接）'}`,
+      `本群会话：${routed.unmapped === true ? '未绑定' : `${routed.sessionName}（${String(routed.sessionId).slice(0, 8)}）`}`,
+      `进度卡：${card?.messageId ?? '无'}`,
+      `本月接口调用：${usage.calls ?? 0} / 预警 ${usage.warnAt ?? this.config.quotaWarn}`,
+      `去重表：${this.seen.size} 条 · 已丢弃过期事件 ${this.staleDropped} 条`,
+    ]
+    await this.sendNotice({ chatId: event.chatId, text: lines.join('\n') })
+  }
+
+  async commandSteer(args, event) {
+    const text = String(args ?? '').trim()
+    if (text === '') {
+      await this.sendNotice({ chatId: event.chatId, text: '用法：`/steer <一句话>`。插进当前回合的下一步，而不是排到下一轮。' })
+      return
+    }
+    const routed = await this.channel.request('resolveChat', { chatId: event.chatId })
+    if (routed.unmapped === true) return this.sendNotice({ chatId: event.chatId, text: '这个群还没绑会话。' })
+    const result = await this.channel.request('steer', { sessionId: routed.sessionId, text })
+    await this.sendNotice({ chatId: event.chatId, text: result.ok === true ? '已插进当前回合的下一步。' : `没能插入：${result.error ?? '当前没有在跑的回合'}` })
+  }
+
+  async commandDiag(event) {
+    const usage = await this.channel.request('usage', {})
+    const ping = await this.channel.request('ping', {}).catch((error) => ({ ok: false, error: String(error && error.message) }))
+    await this.sendNotice({ chatId: event.chatId, text: `宿主：${ping.ok === true ? '通' : `不通（${ping.error}）`}\n飞书：${this.feishu.mode}\n调用：${JSON.stringify(usage)}` })
+  }
+}
+
+function describeAttachment(resource, savedPath) {
+  if (resource.type === 'image') return `[飞书图片] ${savedPath}\n（用 read_image 打开）`
+  if (/\.gif$/i.test(resource.name)) return `[飞书动图] ${savedPath}\n（动图，可用 ffmpeg 抽帧成多张图再 read_image）`
+  if (/\.(mp4|mov|webm|mkv)$/i.test(resource.name)) return `[飞书视频] ${savedPath}\n（视频无法直接读；需要理解内容请用 ffmpeg 抽帧）`
+  return `[飞书文件 ${resource.name}] ${savedPath}`
+}
+
+function helpText() {
+  return [
+    '**命令**',
+    '`/bind <会话名|id前8位>` 把一个会话绑到新群',
+    '`/rebind <…>` 把当前群改绑到另一个会话',
+    '`/unbind` 解除当前群的绑定（群不删）',
+    '`/new <标题>` 新建会话 + 群',
+    '`/list` 列会话与绑定状态',
+    '`/stop` 停止当前回合',
+    '`/steer <一句话>` 插进当前回合的下一步',
+    '`/rename <新名>` 改映射里的显示名',
+    '`/status` 连接态、当前会话、用量',
+    '`/diag` 通链路自检',
+    '`/help` 这张表',
+    '',
+    '直接在群里发文字就是给会话下指令；丢图片/文件/视频进群就是给它材料。',
+  ].join('\n')
+}
+
+// ------------------------------------------------------------------ entry point
+
+async function main() {
+  const config = loadConfig()
+  const state = files()
+  fs.mkdirSync(state.root, { recursive: true })
+
+  const feishuMode = flags.get('feishu') ?? 'real'
+  const hostMode = flags.get('host') ?? 'plugin'
+
+  let channel
+  let child
+  if (hostMode === 'mock') {
+    const entry = path.join(HERE, 'host.mock.mjs')
+    const args = [entry]
+    if (flags.get('fast') === 'true') args.push('--fast=true')
+    child = spawn(process.execPath, args, {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    })
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk) => process.stderr.write(chunk))
+    child.on('exit', (code) => {
+      if (relay?.stopping === true) return
+      log('mock-host-exit', { code })
+      process.exit(code === 0 ? 0 : 1)
+    })
+    channel = new Channel({ input: child.stdout, output: child.stdin })
+  } else {
+    channel = new Channel({ input: process.stdin, output: process.stdout })
+  }
+
+  const feishu = createFeishu({
+    mode: feishuMode,
+    appId: config.appId,
+    appSecret: config.appSecret,
+    mockDir: state.mock,
+    log,
+  })
+
+  const relay = new Relay({ config, feishu, channel })
+  if (hostMode === 'mock') {
+    // In mock mode our stdin is free for test frames; with a real plugin it is
+    // the channel itself, and the plugin never sends `test` frames.
+    relay.control = (frame) => process.stdout.write(encode(frame))
+    const readTest = createReader((frame) => {
+      if (frame.t === 'test') relay.handleTest(frame)
+    }, (problem) => log('bad-test-frame', problem))
+    process.stdin.setEncoding('utf8')
+    process.stdin.on('data', readTest)
+  }
+  const shutdown = async (code) => {
+    if (relay.stopping) return
+    relay.stopping = true
+    try { await feishu.stop() } catch { /* best effort */ }
+    try { child?.kill() } catch { /* best effort */ }
+    process.exit(code)
+  }
+  process.on('SIGINT', () => void shutdown(0))
+  process.on('SIGTERM', () => void shutdown(0))
+  process.stdin.on('end', () => void shutdown(0))
+
+  try {
+    await relay.start()
+  } catch (error) {
+    const message = String(error && error.message)
+    if (/app_secret|appId|99991663|99991661|tenant_access_token/i.test(message)) fail(EXIT_AUTH, 'auth-failed', { detail: message })
+    fail(1, 'start-failed', { detail: message })
+  }
+}
+
+void main()

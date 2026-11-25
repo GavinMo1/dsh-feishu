@@ -1,0 +1,424 @@
+// Host-plugin tests: the DSH-facing half, driven by a fake `ctx`.
+//
+// What is asserted here is the part that only shows up against real DSH
+// semantics: `resolveAgent`'s four failure codes are told apart, the three
+// delivery outcomes stay three outcomes, and a question that loses its channel is
+// handed back rather than answered.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-plugin-'))
+process.env.FEISHU_BRIDGE_STATE = root
+process.env.FEISHU_BRIDGE_LLM_MODULE = ''
+
+const { __test } = await import('../index.js')
+const { Bridge, codeOf, AGENT_ERROR_TEXT } = __test
+
+const CONFIG = {
+  app_id: 'cli_test',
+  app_secret: 'secret-test',
+  allowed_open_ids: ['ou_owner'],
+  owner_open_id: 'ou_owner',
+  default_workspace: root,
+}
+
+/** A fake `ctx` with just enough shape for the handlers under test. */
+function fakeCtx(options = {}) {
+  const calls = { followup: [], steer: [], flushed: [], cancelled: [] }
+  const agents = new Map()
+  const ctx = {
+    calls,
+    get(key) {
+      if (key === 'profileContext') return { installAnchor: root }
+      if (key === 'sessionTitle') return { get: (session) => ({ title: session.__title }), rename: (session, title) => { session.__title = title } }
+      return undefined
+    },
+    sessionController: {
+      async resolveAgent(sessionId) {
+        if (options.resolveError !== undefined) return { error: options.resolveError }
+        const agent = agents.get(sessionId)
+        if (agent === undefined) return { error: { code: 'session/not-found' } }
+        return { agent }
+      },
+      list: () => ({ items: options.sessions ?? [] }),
+      async create() {
+        if (options.createThrows === true) throw new Error('create failed')
+        return { sessionId: 'sess-new' }
+      },
+    },
+    agents: {
+      get: (sessionId) => agents.get(sessionId),
+      withoutInitiator(fn) {
+        calls.withoutInitiator = (calls.withoutInitiator ?? 0) + 1
+        return fn()
+      },
+    },
+    sessions: {
+      get: (sessionId) => agents.get(sessionId)?.session,
+      async flush(session) {
+        if (options.flushThrows === true) throw new Error('flush failed')
+        calls.flushed.push(session.id)
+        return options.flushResult ?? true
+      },
+    },
+    addAgent(sessionId, extra = {}) {
+      const agent = {
+        id: sessionId,
+        status: extra.status ?? 'idle',
+        session: { id: sessionId, __title: extra.title ?? sessionId },
+        inbox: { nextTurn: extra.nextTurn ?? [], nextStep: [] },
+        followup(message) { calls.followup.push({ sessionId, message }) },
+        steer(message) { calls.steer.push({ sessionId, message }) },
+        cancel(cause, opts) { calls.cancelled.push({ sessionId, cause, opts }) },
+      }
+      agents.set(sessionId, agent)
+      return agent
+    },
+  }
+  return ctx
+}
+
+/** Give each test its own state directory so one test cannot bind another's session. */
+function freshRoot() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-plugin-case-'))
+  process.env.FEISHU_BRIDGE_STATE = dir
+  return dir
+}
+
+function makeBridge(ctx, options = {}) {
+  if (options.root === undefined) freshRoot()
+  else process.env.FEISHU_BRIDGE_STATE = options.root
+  const bridge = new Bridge(ctx, { ...CONFIG, ...options.config }, path.join(process.env.FEISHU_BRIDGE_STATE, 'config.json'))
+  bridge.groups.load()
+  bridge.hostRequire = () => ({ createUserMessage: ({ content, source }) => ({ id: `m${Math.random()}`, content, source }) })
+  return bridge
+}
+
+// ------------------------------------------------------------------ delivery
+
+test('deliver: each resolveAgent failure keeps its own sentence', async () => {
+  for (const [code, expected] of Object.entries(AGENT_ERROR_TEXT)) {
+    const ctx = fakeCtx({ resolveError: { code } })
+    const bridge = makeBridge(ctx)
+    const result = await bridge.deliver({ sessionId: 'sess-1', text: 'hi' })
+    assert.equal(result.ok, false)
+    assert.equal(result.error, code)
+    assert.equal(result.message, expected)
+    assert.equal(codeOf({ code }), code)
+  }
+})
+
+test('deliver: an agent for a different session is refused rather than misrouted', async () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const bridge = makeBridge(ctx)
+  // resolveAgent returns the live agent for 'sess-a' even when asked for 'sess-b'.
+  ctx.sessionController.resolveAgent = async () => ({ agent: ctx.agents.get('sess-a') })
+  const result = await bridge.deliver({ sessionId: 'sess-b', text: 'hi' })
+  assert.equal(result.ok, false)
+  assert.equal(result.error, 'route-mismatch')
+  assert.equal(ctx.calls.followup.length, 0)
+})
+
+test('deliver: success goes through withoutInitiator, and flush is reported separately', async () => {
+  const ctx = fakeCtx({ flushResult: false })
+  ctx.addAgent('sess-a', { title: '统筹' })
+  const bridge = makeBridge(ctx)
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · 统筹')
+  const result = await bridge.deliver({ sessionId: 'sess-a', text: '你好' })
+  assert.equal(result.ok, true)
+  assert.equal(result.sessionName, 'DSH · 统筹')
+  assert.equal(result.flushed, false, 'accepted is not the same fact as persisted')
+  assert.equal(ctx.calls.withoutInitiator, 1)
+  assert.equal(ctx.calls.followup.length, 1)
+  assert.equal(ctx.calls.followup[0].message.content[0].text, '你好')
+  assert.deepEqual(ctx.calls.followup[0].message.source, { kind: 'user' })
+})
+
+test('deliver: a throwing flush does not turn acceptance into failure', async () => {
+  const ctx = fakeCtx({ flushThrows: true })
+  ctx.addAgent('sess-a')
+  const bridge = makeBridge(ctx)
+  const result = await bridge.deliver({ sessionId: 'sess-a', text: 'x' })
+  assert.equal(result.ok, true)
+  assert.equal(result.flushed, false)
+})
+
+test('probeDeliver: distinguishes "queued but not yet claimed" from "never arrived"', () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a', { nextTurn: [{ content: [{ type: 'text', text: '这句在队列' }] }] })
+  const bridge = makeBridge(ctx)
+  assert.equal(bridge.probeDeliver('sess-a', '这句在队列').present, true)
+  assert.equal(bridge.probeDeliver('sess-a', '这句没来过').present, false)
+  assert.equal(bridge.probeDeliver('sess-missing', 'x').present, false)
+})
+
+// -------------------------------------------------------------------- routing
+
+test('routing: chat id is the only inbound key', () => {
+  const ctx = fakeCtx()
+  const bridge = makeBridge(ctx)
+  assert.deepEqual(bridge.resolveChat('oc_unknown'), { unmapped: true })
+  assert.deepEqual(bridge.resolveChat(''), { unmapped: true })
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  assert.equal(bridge.resolveChat('oc_1').sessionId, 'sess-a')
+  assert.equal(bridge.resolveChat('oc_1').state, 'live')
+})
+
+test('routing: a closed session still resolves so the bridge can explain itself', () => {
+  const ctx = fakeCtx()
+  const bridge = makeBridge(ctx)
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  bridge.groups.setState('sess-a', 'closed')
+  assert.equal(bridge.resolveChat('oc_1').state, 'closed')
+})
+
+test('binding: persisted bindings survive a reload and stay consistent both ways', () => {
+  const ctx = fakeCtx()
+  const first = makeBridge(ctx)
+  first.bindSession('sess-a', 'oc_1', 'DSH · A')
+  const second = makeBridge(ctx, { root: process.env.FEISHU_BRIDGE_STATE })
+  assert.equal(second.groups.load(), 'ok')
+  assert.equal(second.resolveChat('oc_1').sessionId, 'sess-a')
+  assert.deepEqual(second.groups.inconsistencies(), [])
+  second.handlers().unbindSession({ sessionId: 'sess-a' })
+  const third = makeBridge(ctx, { root: process.env.FEISHU_BRIDGE_STATE })
+  third.groups.load()
+  assert.deepEqual(third.resolveChat('oc_1'), { unmapped: true })
+})
+
+test('listSessions: a live session contributes its title, a cold one a usable fallback', () => {
+  const ctx = fakeCtx({
+    sessions: [
+      { sessionId: 'sess-live', cwd: 'D:\\work\\alpha', running: true },
+      { sessionId: 'sess-cold', cwd: 'D:\\work\\beta', running: false },
+    ],
+  })
+  const live = ctx.addAgent('sess-live', { title: '统筹' })
+  live.session.__title = '统筹'
+  const bridge = makeBridge(ctx)
+  const { sessions } = bridge.listSessions()
+  assert.equal(sessions[0].title, '统筹')
+  assert.match(sessions[1].title, /^beta · sess-col/)
+  assert.equal(sessions[0].running, true)
+})
+
+test('createSession: a failed create is reported, not thrown into the channel', async () => {
+  const ctx = fakeCtx({ createThrows: true })
+  const bridge = makeBridge(ctx)
+  const result = await bridge.createSession('新会话')
+  assert.equal(result.ok, false)
+  assert.match(String(result.error), /create failed/)
+})
+
+// -------------------------------------------------------------- cancel / steer
+
+test('cancel: the cause is passed so `turn/end` can be attributed to /stop', async () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const bridge = makeBridge(ctx)
+  const result = await bridge.cancelTurn('sess-a')
+  assert.equal(result.ok, true)
+  assert.equal(ctx.calls.cancelled[0].cause, 'feishu-stop')
+  assert.equal(ctx.calls.cancelled[0].opts.keepInbox, true)
+})
+
+test('steer: refused when no turn is running, accepted when one is', async () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-idle', { status: 'idle' })
+  ctx.addAgent('sess-busy', { status: 'running' })
+  const bridge = makeBridge(ctx)
+  assert.equal((await bridge.steer('sess-idle', '插一句')).ok, false)
+  assert.equal((await bridge.steer('sess-busy', '插一句')).ok, true)
+  assert.equal(ctx.calls.steer.length, 1)
+})
+
+// -------------------------------------------------------------------- questions
+
+test('question: an answer resolves the held claim exactly once', () => {
+  const ctx = fakeCtx()
+  const bridge = makeBridge(ctx)
+  let resolved
+  bridge.pending.set('q1', { resolve: (value) => { resolved = value }, questions: [], sessionId: 'sess-a' })
+  assert.equal(bridge.handlers().answerQuestion({ rid: 'q1', answers: [{ id: 'a', selected: ['x'] }] }).ok, true)
+  assert.deepEqual(resolved, { answers: [{ id: 'a', selected: ['x'] }] })
+  assert.equal(bridge.handlers().answerQuestion({ rid: 'q1', answers: [] }).ok, false, 'a second answer is not an error path into the callback')
+})
+
+test('question: an unknown rid is refused without throwing', () => {
+  const ctx = fakeCtx()
+  const bridge = makeBridge(ctx)
+  assert.deepEqual(bridge.handlers().answerQuestion({ rid: 'nope', answers: [] }), { ok: false, error: 'unknown-rid' })
+})
+
+test('question: the waterfall is claimed ahead of the desktop forwarder', () => {
+  const registrations = []
+  const ctx = fakeCtx()
+  ctx.on = (event, listener, prepend) => { registrations.push({ event, prepend, listener }) }
+  const bridge = makeBridge(ctx)
+  bridge.registerAnswerers()
+  const question = registrations.find((item) => item.event === 'user-questions/request')
+  const approval = registrations.find((item) => item.event === 'approval/request')
+  assert.equal(question.prepend, true, 'without prepend the desktop browser always wins the claim')
+  assert.equal(approval.prepend, true)
+})
+
+test('question: with no relay channel the claim is declined, so the GUI keeps it', async () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const bridge = makeBridge(ctx)
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  let nextCalls = 0
+  const outcome = await bridge.onUserQuestion({ agent: ctx.agents.get('sess-a'), questions: [] }, async () => { nextCalls += 1; return { answers: [] } })
+  assert.equal(nextCalls, 1)
+  assert.deepEqual(outcome, { answers: [] })
+})
+
+test('question: an unbound session is never claimed', async () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const bridge = makeBridge(ctx)
+  let nextCalls = 0
+  await bridge.onUserQuestion({ agent: ctx.agents.get('sess-a'), questions: [] }, async () => { nextCalls += 1; return { answers: [] } })
+  assert.equal(nextCalls, 1)
+})
+
+test('approval: auto-allow is a deadlock guard and still declines when the relay is down', async () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const bridge = makeBridge(ctx)
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  let nextCalls = 0
+  const declined = await bridge.onApproval({ agent: ctx.agents.get('sess-a'), toolName: 'bash' }, async () => { nextCalls += 1; return 'rejected' })
+  assert.equal(declined, 'rejected')
+  assert.equal(nextCalls, 1)
+
+  // With a channel present the guard answers for itself.
+  bridge.channel = { closed: false, notify: () => {} }
+  const allowed = await bridge.onApproval({ agent: ctx.agents.get('sess-a'), toolName: 'bash' }, async () => { nextCalls += 1 })
+  assert.equal(allowed, 'allowed-once')
+  assert.equal(nextCalls, 1, 'the guard must not also call next()')
+})
+
+// ------------------------------------------------------------------ card pushes
+
+test('cards: session events become card updates, and turn end also emits the full result', () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const bridge = makeBridge(ctx)
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  const sent = []
+  bridge.channel = { closed: false, notify: (name, data) => sent.push({ name, data }) }
+
+  bridge.onSessionEvent(ctx.agents.get('sess-a').session, { type: 'turn/start', data: { turn: 1 } })
+  bridge.onSessionEvent(ctx.agents.get('sess-a').session, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: '完整结果全文' }] } },
+  })
+  bridge.onSessionEvent(ctx.agents.get('sess-a').session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+
+  const updates = sent.filter((item) => item.name === 'card/update')
+  const results = sent.filter((item) => item.name === 'result')
+  assert.ok(updates.length >= 3)
+  assert.equal(updates.at(-1).data.final, true)
+  assert.equal(results.length, 1)
+  assert.equal(results[0].data.text, '完整结果全文', 'the group gets the untruncated text, not the card summary')
+})
+
+test('cards: an unbound session never reaches a chat', () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const bridge = makeBridge(ctx)
+  const sent = []
+  bridge.channel = { closed: false, notify: (name, data) => sent.push({ name, data }) }
+  bridge.onSessionEvent(ctx.agents.get('sess-a').session, { type: 'turn/start', data: { turn: 1 } })
+  assert.equal(sent.length, 0)
+})
+
+// ------------------------------------------------------------------ reconcile
+
+test('reconcile: an unanswered question from a previous run is announced, never replayed', async () => {
+  const ctx = fakeCtx()
+  const bridge = makeBridge(ctx)
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  const sent = []
+  bridge.channel = { closed: false, notify: (name, data) => sent.push({ name, data }) }
+  const { writeState } = await import('../lib/jsonstore.js')
+  writeState(bridge.state.pending, { version: 1, pending: [{ rid: 'q9', sessionId: 'sess-a', questions: [{ id: 'a', question: 'Q' }], at: Date.now() }] })
+  writeState(bridge.state.cards, { version: 1, cards: {} })
+
+  await bridge.reconcile()
+  const notices = sent.filter((item) => item.name === 'notice')
+  assert.equal(notices.length, 1)
+  assert.match(notices[0].data.text, /没答完/)
+  assert.equal(sent.filter((item) => item.name === 'question/request').length, 0, 'never re-asks on the user behalf')
+  const after = JSON.parse(fs.readFileSync(bridge.state.pending, 'utf8'))
+  assert.deepEqual(after.pending, [], 'the stale record is cleared')
+})
+
+test('reconcile: a surviving card is expired by message id, not reposted and not left running', async () => {
+  const ctx = fakeCtx()
+  const bridge = makeBridge(ctx)
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  const sent = []
+  bridge.channel = { closed: false, notify: (name, data) => sent.push({ name, data }) }
+  const { writeState } = await import('../lib/jsonstore.js')
+  writeState(bridge.state.pending, { version: 1, pending: [] })
+  writeState(bridge.state.cards, { version: 1, cards: { 'sess-a': { chatId: 'oc_1', messageId: 'om_old', updatedAt: Date.now() } } })
+
+  await bridge.reconcile()
+  const expiries = sent.filter((item) => item.name === 'card/expire')
+  assert.equal(expiries.length, 1)
+  assert.equal(expiries[0].data.messageId, 'om_old')
+  assert.equal(sent.filter((item) => item.name === 'card/update').length, 0, 'expiring must not create a second card')
+  assert.deepEqual(bridge.cardsFile, {}, 'the stale entry is dropped so the next turn starts a fresh card')
+})
+
+test('files: a presented file is forwarded into the group, and a missing one is only logged', () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const bridge = makeBridge(ctx)
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  const sent = []
+  bridge.channel = { closed: false, notify: (name, data) => sent.push({ name, data }) }
+  const real = path.join(process.env.FEISHU_BRIDGE_STATE, 'artifact.txt')
+  fs.writeFileSync(real, 'hello', 'utf8')
+  bridge.onSessionEvent(ctx.agents.get('sess-a').session, {
+    type: 'tool/call',
+    data: { turn: 1, step: 1, callId: 'c1', name: 'present', arguments: JSON.stringify({ files: [{ path: real }, { path: path.join(process.env.FEISHU_BRIDGE_STATE, 'nope.txt') }] }) },
+  })
+  const forwards = sent.filter((item) => item.name === 'file/send')
+  assert.equal(forwards.length, 1, 'only a file that exists is forwarded')
+  assert.equal(forwards[0].data.filePath, real)
+})
+
+test('files: a malformed present payload does not become a crash', () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const bridge = makeBridge(ctx)
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  const sent = []
+  bridge.channel = { closed: false, notify: (name, data) => sent.push({ name, data }) }
+  bridge.onSessionEvent(ctx.agents.get('sess-a').session, { type: 'tool/call', data: { name: 'present', arguments: 'not json' } })
+  assert.equal(sent.filter((item) => item.name === 'file/send').length, 0)
+})
+
+test('announce: one hello per bound chat, and never twice', async () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  ctx.addAgent('sess-b')
+  const bridge = makeBridge(ctx)
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  bridge.groups.bind('sess-b', 'oc_2', 'DSH · B')
+  const sent = []
+  bridge.channel = { closed: false, notify: (name, data) => sent.push({ name, data }), request: async () => ({ ok: true }) }
+  await bridge.announce()
+  await bridge.announce()
+  const hellos = sent.filter((item) => item.name === 'notice')
+  assert.equal(hellos.length, 2)
+  assert.match(hellos[0].data.text, /桥已上线/)
+  assert.match(hellos[0].data.text, /DSH · A/)
+})

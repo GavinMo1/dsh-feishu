@@ -1,0 +1,46 @@
+{
+  "name": "dsh-feishu-bridge",
+  "version": "0.1.0",
+  "description": "Drive DeepSeek Harness from Feishu (Lark): one chat per session, a progress card that updates in place, a question menu on your phone, and full results in the chat.",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "feishu",
+    "lark",
+    "remote",
+    "bridge"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "files": [
+    "index.js",
+    "lib/",
+    "bridge/",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./lib/pure": "./lib/pure.js",
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.3.0-0",
+    "@deepseek-ai/schemastery": ">=3.19.0"
+  },
+  "scripts": {
+    "test": "node --test test/lib.test.mjs test/cards.test.mjs test/plugin.test.mjs test/defaults.test.mjs",
+    "smoke": "node test/smoke.mjs"
+  }
+}

@@ -1,0 +1,648 @@
+// The Host half of the bridge: the only part that holds `ctx`.
+//
+// Division of labour: this file speaks DSH (`ctx.agents`, `ctx.sessions`,
+// `ctx.sessionController`, `session/event`, the two waterfalls) and never speaks
+// Feishu; the child process speaks Feishu and never speaks DSH. They meet on
+// NDJSON over stdio, so no token is ever minted, no port is opened and no DSH
+// credential leaves the Host process.
+//
+// Two waterfall answerers live here, and both exist to stop a session hanging
+// while the user is away from the keyboard:
+//  * `user-questions/request` is claimed so the question reaches the phone. If
+//    the child dies mid-answer the claim is handed back to the desktop GUI rather
+//    than resolved, because a cancelled question is not a refusal;
+//  * `approval/request` is answered `allowed-once` because this deployment runs
+//    `danger-full-access`. That is a deadlock guard, not a permission policy: the
+//    group gets a trace line for every one.
+import fs from 'node:fs'
+import net from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import crypto from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { createRequire } from 'node:module'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+import { Channel, PEER_DOWN } from './lib/channel.js'
+import { files } from './lib/paths.js'
+import { GroupsStore, LIVE, CLOSED, DEAD } from './lib/groups.js'
+import { CardModel } from './lib/cardmodel.js'
+import { ABSENT, CORRUPT, RECOVERED, readState, writeState } from './lib/jsonstore.js'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+export const name = 'feishu-bridge'
+export const inject = ['agents', 'sessions', 'sessionController']
+
+/** Exit codes the relay uses for conditions a restart cannot fix. */
+const NON_RETRYABLE_EXITS = new Set([0, 2, 3])
+
+/** The five `resolveAgent` failure codes, each with a sentence a human can act on. */
+const AGENT_ERROR_TEXT = {
+  'session/not-found': '这个会话不存在了。',
+  'session/writer-held': '这个会话正被另一个 DSH 实例持有，请关掉那个实例。',
+  'session/agent-busy': '这是子代理会话，不能单独接管。',
+  'gateway/internal': 'DSH 内部出错，会话打不开。',
+}
+
+let logFile
+
+function log(event, detail = {}) {
+  const line = `${JSON.stringify({ at: new Date().toISOString(), side: 'plugin', event, ...detail })}\n`
+  try {
+    if (logFile === undefined) return
+    fs.appendFileSync(logFile, line, 'utf8')
+  } catch { /* logging must never break the bridge */ }
+}
+
+// ------------------------------------------------------------------- config
+
+function readConfig(configPath) {
+  try {
+    return JSON.parse(fs.readFileSync(configPath, 'utf8'))
+  } catch {
+    return undefined
+  }
+}
+
+// -------------------------------------------------------------- single instance
+
+/**
+ * Take an exclusive OS-level lock for this bridge.
+ *
+ * A named pipe rather than a pid file: the kernel releases it when the process
+ * dies, so there is no stale-lock decision to get wrong and no pid-reuse window.
+ * A pipe is not a network port — nothing is reachable from outside this machine.
+ */
+function acquireInstanceLock(name) {
+  return new Promise((resolve) => {
+    const server = net.createServer((socket) => socket.end())
+    server.once('error', (error) => resolve({ ok: false, detail: String(error && error.code) }))
+    server.once('listening', () => resolve({ ok: true, server }))
+    server.listen(`\\\\.\\pipe\\${name}`)
+  })
+}
+
+function lockName(root) {
+  const digest = crypto.createHash('sha256').update(root).digest('hex').slice(0, 12)
+  return `cc-feishu-dsh-${digest}`
+}
+
+// ------------------------------------------------------------------- the bridge
+
+class Bridge {
+  constructor(ctx, config, configPath) {
+    this.ctx = ctx
+    this.config = config
+    this.configPath = configPath
+    this.state = files()
+    this.groups = new GroupsStore(this.state.groups)
+    this.cards = new Map()
+    this.pending = new Map()
+    this.seq = 0
+    this.child = undefined
+    this.channel = undefined
+    this.restarts = 0
+    this.stopped = false
+    this.hostRequire = undefined
+  }
+
+  async start() {
+    this.groups.load()
+    if (this.groups.unusable) {
+      log('groups-unusable', { kind: this.groups.loadedAs, detail: this.groups.loadDetail })
+      this.refuseGroupRouting = true
+    }
+
+    const lock = await acquireInstanceLock(lockName(this.state.root))
+    if (!lock.ok) {
+      log('instance-busy', { detail: lock.detail })
+      // Do not spawn: a second long connection would split Feishu's event
+      // delivery between two clients and make messages appear at random.
+      return
+    }
+    this.lockServer = lock.server
+
+    this.hostRequire = createRequire(this.ctx.get('profileContext')?.installAnchor ?? this.state.root)
+    this.spawnRelay()
+    this.registerAnswerers()
+    await this.reconcile()
+  }
+
+  spawnRelay() {
+    if (this.stopped) return
+    const entry = path.join(HERE, 'bridge', 'relay.mjs')
+    // `real` is the only production mode. The override exists so a test can drive
+    // the whole plugin against the mock client without weakening the default.
+    const feishuMode = process.env.FEISHU_BRIDGE_FEISHU_MODE ?? 'real'
+    this.child = spawn(process.execPath, [entry, '--host=plugin', `--feishu=${feishuMode}`], {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', FEISHU_BRIDGE_CONFIG: this.configPath, FEISHU_BRIDGE_STATE: this.state.root },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    })
+    this.child.stderr.setEncoding('utf8')
+    this.child.stderr.on('data', (chunk) => {
+      try {
+        fs.appendFileSync(this.state.log, String(chunk), 'utf8')
+      } catch { /* ignore */ }
+    })
+    this.channel = new Channel({ input: this.child.stdout, output: this.child.stdin, log })
+    this.channel.onRequest({ name: 'ping', fn: () => ({ ok: true, side: 'plugin' }) })
+    for (const [method, fn] of Object.entries(this.handlers())) this.channel.onRequest({ name: method, fn })
+    this.channel.onEvent((eventName, data) => this.onRelayEvent(eventName, data))
+    this.child.on('exit', (code, signal) => this.onChildExit(code, signal))
+    log('relay-spawned', { pid: this.child.pid })
+    void this.announce()
+  }
+
+  /**
+   * Say hello in every bound group once per process start.
+   *
+   * Without it a silent bridge and a crashed bridge look identical from the
+   * phone, and the user's first hint would be "my message did nothing".
+   */
+  async announce() {
+    if (this.greeted === true) return
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      try {
+        await this.channel.request('ping', {}, 2000)
+        break
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 500))
+      }
+    }
+    if (this.greeted === true) return
+    this.greeted = true
+    const rows = this.groups.entries().filter(([, row]) => row.state !== DEAD)
+    for (const [sessionId, row] of rows) {
+      this.channel?.notify('notice', {
+        sessionId,
+        chatId: row.chatId,
+        text: `桥已上线（pid ${process.pid}，${new Date().toLocaleTimeString('zh-CN', { hour12: false })}）。在这个群发消息就是给「${row.name ?? sessionId}」下指令。`,
+      })
+    }
+    log('announced', { chats: rows.length })
+  }
+
+  onChildExit(code, signal) {
+    log('child-exit', { code, signal, restarts: this.restarts })
+    // A dead child means questions and approvals lose their channel: hand every
+    // held question back to the desktop instead of leaving the turn stuck.
+    this.channel?.markDown('child-exit')
+    for (const [rid, entry] of this.pending) {
+      entry.resolve(PEER_DOWN)
+      this.pending.delete(rid)
+    }
+    if (this.stopped) return
+    if (NON_RETRYABLE_EXITS.has(code ?? 0)) {
+      log('bridge-given-up', { reason: code === 2 ? 'config' : code === 3 ? 'auth' : 'clean-exit' })
+      return
+    }
+    this.restarts += 1
+    if (this.restarts > 10) {
+      log('bridge-given-up', { reason: 'restart-budget', restarts: this.restarts })
+      return
+    }
+    const delay = Math.min(60_000, 1000 * 2 ** (this.restarts - 1))
+    log('child-restart', { attempt: this.restarts, delayMs: delay })
+    this.restartTimer = setTimeout(() => this.spawnRelay(), delay)
+  }
+
+  stop() {
+    this.stopped = true
+    if (this.restartTimer !== undefined) clearTimeout(this.restartTimer)
+    try { this.child?.stdin?.end() } catch { /* ignore */ }
+    try { this.child?.kill() } catch { /* ignore */ }
+    try { this.lockServer?.close() } catch { /* ignore */ }
+  }
+
+  // ---- DSH -> relay
+
+  registerAnswerers() {
+    const ctx = this.ctx
+    const question = this.onUserQuestion.bind(this)
+    const approval = this.onApproval.bind(this)
+    // prepend puts these ahead of the api-remotes forwarder, which registers a
+    // plain listener; without it the desktop browser always wins the claim and a
+    // phone user never sees the question at all.
+    this.listen('user-questions/request', question)
+    this.listen('approval/request', approval)
+
+    ctx.on('session/event', (session, event) => this.onSessionEvent(session, event))
+  }
+
+  listen(event, listener) {
+    try {
+      this.ctx.on(event, listener, true)
+      log('answerer-registered', { event, prepend: true })
+    } catch (error) {
+      // A host that rejects the third argument still gets a working, if later,
+      // answerer — and the log says so.
+      this.ctx.on(event, listener)
+      log('answerer-registered', { event, prepend: false, detail: String(error && error.message) })
+    }
+  }
+
+  /** Claim a question so it reaches the phone, and hand it back if the relay dies. */
+  async onUserQuestion(request, next) {
+    if (this.config.auto_answer_user_questions === false) return next()
+    if (this.channel === undefined || this.channel.closed) return next()
+    const agent = request.agent
+    const sessionId = agent?.session?.id
+    if (sessionId === undefined) return next()
+    const binding = this.groups.entryForSession(sessionId)
+    if (binding === undefined || binding.state === DEAD) return next()
+
+    const rid = `q${++this.seq}`
+    const answered = new Promise((resolve) => {
+      this.pending.set(rid, { resolve, questions: request.questions ?? [], sessionId })
+    })
+    const down = new Promise((resolve) => {
+      this.channel.onDown(() => resolve(PEER_DOWN))
+    })
+    request.signal?.addEventListener('abort', () => {
+      this.pending.delete(rid)
+      this.channel?.notify('question/closed', { rid, reason: 'aborted' })
+    }, { once: true })
+
+    this.writePending()
+    this.channel.notify('question/request', {
+      rid,
+      sessionId,
+      chatId: binding.chatId,
+      sessionName: binding.name ?? sessionId,
+      questions: request.questions ?? [],
+    })
+    log('question-claimed', { rid, sessionId, count: (request.questions ?? []).length })
+
+    const outcome = await Promise.race([answered, down])
+    this.pending.delete(rid)
+    this.writePending()
+    if (outcome === PEER_DOWN) {
+      // No timeout path exists in `legacy` mode, and inventing an answer would
+      // push the model down a branch the user never chose. Hand the question back.
+      log('question-handed-back', { rid })
+      return next()
+    }
+    return outcome
+  }
+
+  /** A deadlock guard, not a permission policy. Logged to the group on every use. */
+  async onApproval(request, next) {
+    if (this.config.auto_allow_approval === false) return next()
+    if (this.channel === undefined || this.channel.closed) return next()
+    const sessionId = request.agent?.session?.id
+    const binding = sessionId === undefined ? undefined : this.groups.entryForSession(sessionId)
+    if (binding !== undefined) {
+      this.channel.notify('approval/autoallowed', {
+        sessionId, chatId: binding.chatId, toolName: request.toolName, reason: request.reason,
+      })
+    }
+    log('approval-auto-allowed', { sessionId, tool: request.toolName })
+    return 'allowed-once'
+  }
+
+  /**
+   * Resolve the LLM module lazily. The real anchor is the DSH installation; the
+   * env override exists only so tests can supply a stub, never for production.
+   */
+  async llm() {
+    if (this.llmModule !== undefined) return this.llmModule
+    const override = process.env.FEISHU_BRIDGE_LLM_MODULE
+    if (typeof override === 'string' && override !== '') {
+      this.llmModule = await import(pathToFileURL(override).href)
+    } else {
+      this.llmModule = this.hostRequire('@deepseek-ai/dsh-llm')
+    }
+    return this.llmModule
+  }
+
+  /**
+   * Send the files an agent chose to present into the group.
+   *
+   * This is the one place a file produced *by* the agent reaches the phone, and it
+   * hangs off `present` rather than a new command: the model already tells the
+   * user "here are the files" through that tool, so the bridge only has to make
+   * them real on the other side.
+   */
+  forwardPresentedFiles(sessionId, binding, data) {
+    if (this.channel === undefined || this.channel.closed) return
+    let args
+    try {
+      args = JSON.parse(String(data.arguments ?? '{}'))
+    } catch {
+      return
+    }
+    const files = Array.isArray(args?.files) ? args.files : []
+    let sent = 0
+    for (const entry of files) {
+      if (sent >= 5) break
+      const filePath = typeof entry === 'string' ? entry : entry?.path
+      if (typeof filePath !== 'string' || filePath === '') continue
+      if (!fs.existsSync(filePath)) {
+        log('present-missing-file', { sessionId, filePath })
+        continue
+      }
+      sent += 1
+      this.channel.notify('file/send', { sessionId, chatId: binding.chatId, filePath })
+    }
+    if (sent > 0) log('present-forwarded', { sessionId, files: sent })
+  }
+
+  onSessionEvent(session, event) {
+    const sessionId = session?.id
+    if (sessionId === undefined) return
+    const binding = this.groups.entryForSession(sessionId)
+    if (binding === undefined || binding.state === DEAD) return
+    if (this.channel === undefined || this.channel.closed) return
+    let model = this.cards.get(sessionId)
+    if (model === undefined) {
+      model = new CardModel({ sessionName: binding.name ?? sessionId })
+      this.cards.set(sessionId, model)
+    }
+    // `present` is both a card line and the agent's way of handing files over, so
+    // it is inspected before the model folds the event in.
+    if (event.type === 'tool/call' && event.data?.name === 'present') this.forwardPresentedFiles(sessionId, binding, event.data)
+    const update = model.apply(event)
+    if (update === null) return
+    this.channel.notify('card/update', { sessionId, chatId: binding.chatId, card: update.card, final: update.final })
+    if (event.type === 'turn/end') {
+      const text = model.resultText
+      if (text !== '') this.channel.notify('result', { sessionId, chatId: binding.chatId, text })
+      this.groups.touch(sessionId)
+      try { this.groups.persist() } catch { /* a failed touch is not worth failing the turn */ }
+    }
+    if (event.type === 'turn/start') this.saveCard(sessionId, binding.chatId)
+  }
+
+  // ---- relay -> DSH
+
+  handlers() {
+    return {
+      listSessions: () => this.listSessions(),
+      listBindings: () => ({ bindings: this.groups.entries().map(([sessionId, row]) => ({ sessionId, ...row })) }),
+      resolveChat: ({ chatId }) => this.resolveChat(chatId),
+      bindSession: ({ sessionId, chatId, name }) => this.bindSession(sessionId, chatId, name),
+      unbindSession: ({ sessionId }) => ({ ok: this.groups.unbind(sessionId) && this.persistGroups() }),
+      renameBinding: ({ sessionId, name }) => ({ ok: this.groups.setName(sessionId, name) && this.persistGroups() }),
+      createSession: ({ title }) => this.createSession(title),
+      deliver: (params) => this.deliver(params),
+      probeDeliver: ({ sessionId, text }) => this.probeDeliver(sessionId, text),
+      cancel: ({ sessionId }) => this.cancelTurn(sessionId),
+      steer: ({ sessionId, text }) => this.steer(sessionId, text),
+      answerQuestion: ({ rid, answers }) => this.answerQuestion(rid, answers),
+    }
+  }
+
+  listSessions() {
+    const rows = this.ctx.sessionController.list({}, undefined) ?? { items: [] }
+    const items = Array.isArray(rows.items) ? rows.items : []
+    const sessions = items.map((item) => {
+      let title
+      const live = this.ctx.sessions.get?.(item.sessionId)
+      if (live !== undefined) title = this.ctx.get('sessionTitle')?.get?.(live)?.title
+      if (typeof title !== 'string' || title === '') {
+        const base = typeof item.cwd === 'string' && item.cwd !== '' ? path.basename(item.cwd) : '未命名'
+        title = `${base} · ${String(item.sessionId).slice(0, 8)}`
+      }
+      return { sessionId: item.sessionId, title, cwd: item.cwd, running: item.running === true }
+    })
+    return { sessions }
+  }
+
+  resolveChat(chatId) {
+    if (typeof chatId !== 'string' || chatId === '') return { unmapped: true }
+    const sessionId = this.groups.sessionForChat(chatId)
+    if (sessionId === undefined) return { unmapped: true }
+    const row = this.groups.entryForSession(sessionId)
+    return { sessionId, sessionName: row?.name ?? sessionId, state: row?.state ?? LIVE }
+  }
+
+  bindSession(sessionId, chatId, name) {
+    this.groups.bind(sessionId, chatId, name)
+    if (this.persistGroups()) return { ok: true, sessionId, chatId }
+    return { ok: false, error: 'persist-failed' }
+  }
+
+  async createSession(title) {
+    try {
+      const created = await this.ctx.sessionController.create({ cwd: this.config.default_workspace })
+      const live = this.ctx.sessions.get?.(created.sessionId)
+      if (live !== undefined && typeof title === 'string' && title !== '') {
+        this.ctx.get('sessionTitle')?.rename?.(live, title)
+      }
+      return { ok: true, sessionId: created.sessionId }
+    } catch (error) {
+      return { ok: false, error: String(error && error.message) }
+    }
+  }
+
+  async deliver({ sessionId, text }) {
+    const result = await this.ctx.sessionController.resolveAgent(sessionId)
+    if (result.error !== undefined) {
+      const code = codeOf(result.error)
+      return { ok: false, error: code, message: AGENT_ERROR_TEXT[code] ?? '会话打不开。' }
+    }
+    const agent = result.agent
+    if (agent === undefined || agent.session?.id !== sessionId) {
+      return { ok: false, error: 'route-mismatch' }
+    }
+    const { createUserMessage } = await this.llm()
+    const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
+    this.ctx.agents.withoutInitiator(() => agent.followup(message))
+    log('deliver-accepted', { sessionId })
+    let flushed = false
+    try {
+      flushed = await this.ctx.sessions.flush(agent.session)
+    } catch (error) {
+      log('deliver-flush-failed', { sessionId, detail: String(error && error.message) })
+    }
+    log('deliver-flushed', { sessionId, flushed })
+    const row = this.groups.entryForSession(sessionId)
+    return { ok: true, sessionName: row?.name ?? sessionId, flushed }
+  }
+
+  probeDeliver(sessionId, text) {
+    const agent = this.ctx.agents.get?.(sessionId)
+    const inbox = agent?.inbox
+    const pending = [...(inbox?.nextTurn ?? []), ...(inbox?.nextStep ?? [])]
+    const hit = pending.some((message) => JSON.stringify(message?.content ?? '').includes(text))
+    return { present: hit }
+  }
+
+  async cancelTurn(sessionId) {
+    const result = await this.ctx.sessionController.resolveAgent(sessionId)
+    if (result.error !== undefined) return { ok: false, error: codeOf(result.error) }
+    try {
+      result.agent.cancel('feishu-stop', { keepInbox: true })
+      log('cancel-requested', { sessionId })
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, error: String(error && error.message) }
+    }
+  }
+
+  async steer(sessionId, text) {
+    const result = await this.ctx.sessionController.resolveAgent(sessionId)
+    if (result.error !== undefined) return { ok: false, error: codeOf(result.error) }
+    if (result.agent.status === 'idle') return { ok: false, error: '当前没有在跑的回合' }
+    const { createUserMessage } = await this.llm()
+    const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
+    this.ctx.agents.withoutInitiator(() => result.agent.steer(message))
+    log('steer-accepted', { sessionId })
+    return { ok: true }
+  }
+
+  answerQuestion(rid, answers) {
+    const entry = this.pending.get(rid)
+    if (entry === undefined) return { ok: false, error: 'unknown-rid' }
+    this.pending.delete(rid)
+    entry.resolve({ answers })
+    log('question-answered', { rid })
+    this.writePending()
+    return { ok: true }
+  }
+
+  // ---- relay -> plugin notifications
+
+  onRelayEvent(name, data) {
+    if (name === 'card/message') {
+      const entry = this.cards.get(data.sessionId)
+      if (entry !== undefined) this.saveCard(data.sessionId, data.chatId, data.messageId)
+      return
+    }
+    log('relay-event-ignored', { name })
+  }
+
+  // ---- persistence
+
+  persistGroups() {
+    try {
+      this.groups.persist()
+      return true
+    } catch (error) {
+      log('groups-persist-failed', { detail: String(error && error.message) })
+      return false
+    }
+  }
+
+  saveCard(sessionId, chatId, messageId) {
+    const key = `${sessionId}`
+    const previous = this.cardsFile?.[key]
+    this.cardsFile = this.cardsFile ?? {}
+    this.cardsFile[key] = { chatId, messageId: messageId ?? previous?.messageId, updatedAt: Date.now() }
+    try {
+      writeState(this.state.cards, { version: 1, cards: this.cardsFile })
+    } catch (error) {
+      log('cards-persist-failed', { detail: String(error && error.message) })
+    }
+  }
+
+  writePending() {
+    const pending = [...this.pending.entries()].map(([rid, entry]) => ({
+      rid, sessionId: entry.sessionId, questions: entry.questions, at: Date.now(),
+    }))
+    try {
+      writeState(this.state.pending, { version: 1, pending })
+    } catch (error) {
+      log('pending-persist-failed', { detail: String(error && error.message) })
+    }
+  }
+
+  /**
+   * Startup reconciliation.
+   *
+   * `legacy` questions have no timeout path, so an unanswered question from a
+   * previous run cannot be replayed — the only honest action is to say so in the
+   * group and let the session ask again.
+   */
+  async reconcile() {
+    const cards = readState(this.state.cards, (value) => (value !== null && typeof value === 'object' ? null : 'not an object'))
+    if (cards.kind === CORRUPT) log('cards-corrupt', { detail: cards.detail })
+    if (cards.kind !== ABSENT && cards.kind !== CORRUPT) {
+      this.cardsFile = cards.value?.cards ?? {}
+      for (const [sessionId, row] of Object.entries(this.cardsFile)) {
+        const binding = this.groups.entryForSession(sessionId)
+        if (binding === undefined) continue
+        // The old card will never update again, so it is closed rather than
+        // adopted: a card still reading "运行中" is a job the user waits on forever.
+        this.channel?.notify('card/expire', {
+          sessionId,
+          chatId: row.chatId ?? binding.chatId,
+          messageId: row.messageId,
+        })
+      }
+      log('cards-reconciled', { count: Object.keys(this.cardsFile).length })
+      this.cardsFile = {}
+    } else {
+      this.cardsFile = {}
+    }
+
+    const pending = readState(this.state.pending, (value) => (value !== null && typeof value === 'object' ? null : 'not an object'))
+    if (pending.kind === CORRUPT) log('pending-corrupt', { detail: pending.detail })
+    const rows = pending.kind === ABSENT || pending.kind === CORRUPT ? [] : (pending.value?.pending ?? [])
+    if (rows.length > 0) {
+      const byChat = new Map()
+      for (const row of rows) {
+        const binding = this.groups.entryForSession(row.sessionId)
+        if (binding === undefined) continue
+        byChat.set(binding.chatId, (byChat.get(binding.chatId) ?? 0) + 1)
+      }
+      for (const [chatId, count] of byChat) {
+        this.channel?.notify('notice', {
+          chatId,
+          text: `上次有 ${count} 个问题没答完。桥重启过，那些问题已经失效了——让会话重新问一次就行。`,
+        })
+      }
+      log('pending-reconciled', { count: rows.length })
+    }
+    try {
+      writeState(this.state.pending, { version: 1, pending: [] })
+    } catch { /* ignore */ }
+  }
+}
+
+function codeOf(error) {
+  if (error === null || error === undefined) return 'gateway/internal'
+  if (typeof error === 'string') return error
+  return String(error.code ?? error.data?.code ?? error.name ?? 'gateway/internal')
+}
+
+// ---------------------------------------------------------------- entry point
+
+export function apply(ctx) {
+  const state = files()
+  try {
+    fs.mkdirSync(state.root, { recursive: true })
+  } catch { /* the spawn will fail loudly instead */ }
+  logFile = state.log
+
+  const configPath = process.env.FEISHU_BRIDGE_CONFIG ?? state.config
+  const config = readConfig(configPath)
+  if (config === undefined) {
+    // No credentials: the bridge stays off and DSH is untouched.
+    log('config-missing', { path: configPath })
+    return
+  }
+
+  // Shape self-check: a renamed or removed host API must close the feature and
+  // say so, not degrade into a bridge that silently stops pushing cards.
+  const missing = []
+  if (typeof ctx.sessionController?.resolveAgent !== 'function') missing.push('sessionController.resolveAgent')
+  if (typeof ctx.agents?.withoutInitiator !== 'function') missing.push('agents.withoutInitiator')
+  if (typeof ctx.sessions?.flush !== 'function') missing.push('sessions.flush')
+  if (typeof ctx.sessionController?.list !== 'function') missing.push('sessionController.list')
+  if (missing.length > 0) {
+    log('api-shape-mismatch', { missing })
+    return
+  }
+
+  const bridge = new Bridge(ctx, config, configPath)
+  void bridge.start().catch((error) => log('start-failed', { detail: String(error && error.stack) }))
+  ctx.effect(() => () => {
+    log('plugin-disposing')
+    bridge.stop()
+  })
+}
+
+/** Internals exposed for tests only: no production path imports this. */
+export const __test = { Bridge, codeOf, lockName, AGENT_ERROR_TEXT }
