@@ -180,3 +180,51 @@
 | 侧栏每个行一个定时器 | 40 行 = 每 5 秒 40 个请求 | §10 |
 | 把 `webServer` 放进 `inject` | 一个徽标不该让整个桥在无 carrier 的部署里不加载 | §10 |
 | 把 `/compact` 当提示词投进会话 | 模型只会读到「用户说了 /compact」，命令不执行 | §13 |
+
+## 15. 飞书平台的硬约束（改代码前先看）
+
+这一节只收**飞书官方平台事实**：不是我们的取舍，是「无论代码怎么写都得绕开」的墙。每条都写了撞上时的样子——那是判断「改哪儿」的唯一线索。设计上的选择在前 14 节，这里不重复论证。
+
+### 15.1 体积：150 KB / 30 KB，量的是请求体字节
+
+- **文本消息 `content` ≤ 150 KB，卡片（`interactive`）/富文本 ≤ 30 KB**，官方没有给字符数上限；单位是**请求体体积**，中文一个字按 UTF-8 算 3 字节。超了统一报 `230025`。（[发送消息](https://open.feishu.cn/document/server-docs/im-v1/message/create)）
+- **没有分片 / 翻页接口**：超长就是一条错误，切分必须自己做。带样式标签（`**x**`、`[x](url)`）会比输入的正文更长。
+- 卡片另有三个独立上限，撞上的表现各不一样：**元素数 ≤ 200**（`plain_text` 文本元素也算一个，超了报 `230099` 内含 `11310`）、**容器嵌套 ≤ 5 层**、**单卡表格 ≤ 5 个**。（[卡片 JSON 2.0 结构](https://open.feishu.cn/document/feishu-cards/card-json-v2-structure)）
+
+### 15.2 频率：单群 5 QPS，新消息与 patch 共用一个额度
+
+- **同一群 / 同一用户 5 QPS**，超了报 `230020`（V1 发送）或 `11233`（V4 发送）。**这个额度是「群内所有机器人共享」的**，别人的机器人同群会占掉你的额度。（[频率控制](https://open.feishu.cn/document/server-docs/api-call-guide/frequency-control)）
+- 接口级另有 **1000 次/分 & 50 次/秒**，超了是 HTTP 429 + `99991400`，响应头 `x-ogw-ratelimit-reset` 给出建议等待秒数；**撞了不要立即重试**。
+- 官方提示避开整点/半点（10:00、17:30 这类）群发，否则容易撞系统压力报 `11232`。
+
+### 15.3 卡片 patch：单条消息 5 QPS、14 天窗口、无总量上限
+
+- `PATCH /open-apis/im/v1/messages/:message_id` 对**单条消息 5 QPS**；**只支持更新 14 天内发送的消息**（超期 `230031`）；**总次数官方未给上限**。（[更新消息卡片](https://open.feishu.cn/document/server-docs/im-v1/message-card/patch)）
+- 三条容易漏的前置：只能更新 `interactive`；**调用身份必须与发卡身份一致**；**更新前后卡片的 `config` 都要显式 `update_multi: true`**，否则报错或「更新成功后立即复原」。
+- 用户点击卡片、卡片回调尚未响应的那一刻**不能更新**（`11310` 里的 `card action is lock`）；正确顺序是**先响应回调，再 patch**。
+
+### 15.4 时限：回调 3 秒 200（不重试），事件 3 秒（重推 4 次）
+
+- **卡片回调必须在 3 秒内回 HTTP 200**。超时报 `200341`；**禁止 3xx 重定向**（`200671`）。官方明确：**卡片回调不像事件订阅那样重推**，推失败客户端直接报错——所以不能指望平台替你兜。（[处理卡片回调](https://open.feishu.cn/document/feishu-cards/handle-card-callbacks)）
+- **长连接事件必须在 3 秒内处理完且不抛异常**（`return` 掉，别 `throw`），否则触发**超时重推，共 4 次，间隔 15 秒 / 5 分钟 / 1 小时 / 6 小时**。（[事件订阅概览](https://open.feishu.cn/document/server-docs/event-subscription-guide/overview)）
+- 3 秒是硬墙，业务动作必须异步化；SDK 官方说法是「先返回，再做事」。
+
+### 15.5 去重：按 `message_id`，官方明确不要依赖 `event_id`
+
+- 接收消息事件文档原文：可能收到重复推送，**幂等去重请用 `message_id`，不要依赖 `event_id`**。（[接收消息](https://open.feishu.cn/document/server-docs/im-v1/message/events/receive)）
+- 重推后 `event_id` 是否相同官方没有明文，所以 **`event_id` 只能当第二层记录**。去重表要**落盘**：进程重启后平台会补推，只存内存会把旧命令再执行一遍。
+
+### 15.6 卡片 JSON 2.0 里不存在的字段/组件，以及会炸掉整条的写法
+
+- **2.0 收到不支持的属性是直接报错**，不是忽略。1.0 时代的写法抄过来会炸，典型三个：**`config.wide_screen_mode`**（宽度改用 `width_mode`）、**`note` 组件**（灰字用 markdown + `<font color='grey'>`）、**`"tag": "action"` 交互模块**（按钮直接放进 `elements`）。
+- **正文里写 `![](url)` 会让整条消息发送失败**：平台把 markdown 图片地址当 `img_key` 解析，本机路径与 http 网址都不认，报 `230099` 内含 `200570`（card contains invalid image keys）。**只有 `img_` 开头的 key 能留**，其余一律改写成文字。
+- 三个「markdown 取值」不是一套，写错直接失败：卡片 `header.title.tag` → `plain_text` / `lark_md`；折叠面板 `header.title.tag` → `plain_text` / `markdown`；`checker` 的 `text.tag` → `lark_md`。
+- 卡片 markdown **不渲染表格**（竖线原样显示）；要表格得用 `table` 组件。列表/引用里缩进的代码块会被整块吞掉。
+
+### 15.7 多选：`form` 只能在 `body.elements` 根层，且进不了折叠面板
+
+- `form`「**只可放在卡片根节点下**」，不能被任何容器包住；折叠面板「**不支持内嵌 `form`**」。两条合起来就是：**多选表单只能平铺在 `body.elements` 根层**，「折叠起来的多选题」做不到。（[折叠面板](https://open.feishu.cn/document/feishu-cards/card-json-v2-components/containers/collapsible-panel)）
+- 提交按钮用 **`form_action_type: "submit"`**，不是 `action_type`（后者是已废弃的历史属性）。
+- **`form` 里每个交互组件都要 `name`**，`checker` 的 `name` 还必须卡内唯一；漏了报 `200530`，整卡提交失败。`multi_select_static` 这类下拉多选**只能嵌在 `form` 里**（`select_static` 在 2.0 没有 `multiple` 字段）。
+
+官方文档总入口：<https://open.feishu.cn/document/>；国际版同构文档：<https://open.larksuite.com/document/>。
