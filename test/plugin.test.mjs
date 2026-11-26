@@ -155,13 +155,29 @@ test('deliver: a throwing flush does not turn acceptance into failure', async ()
   assert.equal(result.flushed, false)
 })
 
-test('probeDeliver: distinguishes "queued but not yet claimed" from "never arrived"', () => {
+test('probeDeliver: a confident yes when queued, never a lying "no"', () => {
   const ctx = fakeCtx()
   ctx.addAgent('sess-a', { nextTurn: [{ content: [{ type: 'text', text: '这句在队列' }] }] })
   const bridge = makeBridge(ctx)
   assert.equal(bridge.probeDeliver('sess-a', '这句在队列').present, true)
-  assert.equal(bridge.probeDeliver('sess-a', '这句没来过').present, false)
-  assert.equal(bridge.probeDeliver('sess-missing', 'x').present, false)
+  // Not in the queue: either the host's claim() already consumed it (delivered!)
+  // or it never arrived. Indistinguishable, so the answer is unknown — a `false`
+  // here is what made the bridge tell the user to re-send a delivered message.
+  const gone = bridge.probeDeliver('sess-a', '这句没来过')
+  assert.equal(gone.present, null)
+  assert.equal(gone.reason, 'not-in-queue')
+  assert.equal(bridge.probeDeliver('sess-missing', 'x').present, null)
+  assert.equal(bridge.probeDeliver('sess-missing', 'x').reason, 'no-live-agent')
+})
+
+test('probeDeliver: a body with a newline or a quote still matches its queued copy', () => {
+  const ctx = fakeCtx()
+  const body = '第一行\n第二行 "引号" 和 反斜杠\\'
+  ctx.addAgent('sess-b', { nextTurn: [{ content: [{ type: 'text', text: body }] }] })
+  const bridge = makeBridge(ctx)
+  // The old comparison ran JSON.stringify(content).includes(text): the escaped
+  // text could never contain a raw newline, so multi-line messages never matched.
+  assert.equal(bridge.probeDeliver('sess-b', body).present, true)
 })
 
 // -------------------------------------------------------------------- routing

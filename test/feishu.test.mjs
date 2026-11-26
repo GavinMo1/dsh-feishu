@@ -6,9 +6,13 @@
 // paths are exercised exactly as production runs them.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 
 import {
   CHAT_GONE_CODES,
+  assertAckEmoji,
   chatAliveVerdict,
   createFeishu,
   createStderrSdkLogger,
@@ -29,6 +33,18 @@ function realClient(overrides = {}) {
             calls.push({ kind: 'chat.get', params })
             if (overrides.chatGet !== undefined) return overrides.chatGet(params)
             return { data: { chat_status: 'active' } }
+          },
+        },
+        messageReaction: {
+          create: async (payload) => {
+            calls.push({ kind: 'messageReaction.create', payload })
+            if (overrides.react !== undefined) return overrides.react(payload)
+            return { data: { reaction_id: 're_1' } }
+          },
+          delete: async (payload) => {
+            calls.push({ kind: 'messageReaction.delete', payload })
+            if (overrides.unreact !== undefined) return overrides.unreact(payload)
+            return { code: 0 }
           },
         },
       },
@@ -149,4 +165,37 @@ test('the SDK logger writes to stderr, never to stdout', () => {
   assert.equal(line.side, 'sdk')
   assert.equal(line.level, 'info')
   assert.match(err[0], /client ready/)
+})
+
+test('reactions: the real client adds and removes one acknowledgement', async () => {
+  const { client, calls } = realClient()
+  const added = await client.react('om_1', 'OnIt')
+  assert.equal(added.reactionId, 're_1')
+  const create = calls.find((call) => call.kind === 'messageReaction.create')
+  assert.deepEqual(create.payload.path, { message_id: 'om_1' })
+  assert.deepEqual(create.payload.data, { reaction_type: { emoji_type: 'OnIt' } })
+  await client.unreact('om_1', 're_1')
+  const removed = calls.find((call) => call.kind === 'messageReaction.delete')
+  assert.deepEqual(removed.payload.path, { message_id: 'om_1', reaction_id: 're_1' })
+})
+
+test('reactions: a misspelled emoji is refused before the request goes out', async () => {
+  const { client, calls } = realClient()
+  for (const wrong of ['onit', 'Checkmark', 'CrossMarked', 'OK', '']) {
+    await assert.rejects(() => client.react('om_1', wrong), /not an acknowledgement emoji/)
+  }
+  assert.equal(calls.some((call) => call.kind === 'messageReaction.create'), false)
+  // The three documented keys are accepted.
+  for (const right of ['OnIt', 'CheckMark', 'CrossMark']) await client.react('om_1', right)
+  assert.equal(calls.filter((call) => call.kind === 'messageReaction.create').length, 3)
+})
+
+test('reactions: the mock client records add and remove', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-mock-'))
+  const client = createFeishu({ mode: 'mock', mockDir: dir })
+  const { reactionId } = await client.react('om_9', 'CheckMark')
+  assert.equal(client.dump().reactions.length, 1)
+  await client.unreact('om_9', reactionId)
+  assert.equal(client.dump().reactions.length, 0)
+  await assert.rejects(() => client.react('om_9', 'nope'), /not an acknowledgement emoji/)
 })

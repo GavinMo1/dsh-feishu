@@ -1,0 +1,188 @@
+// Relay-level behaviour: the pieces that only show up when two things happen at
+// once, or when the host answers something the relay did not expect.
+//
+// The relay is imported (its entry point is guarded), so these run in-process
+// against a recording fake Feishu client and a scripted channel.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+
+import { Relay } from '../bridge/relay.mjs'
+import { ACK } from '../lib/receipt.js'
+
+function fakeFeishu({ slowCardMs = 5 } = {}) {
+  const texts = []
+  const cards = []
+  const patches = []
+  const reactions = []
+  return {
+    mode: 'mock',
+    texts,
+    cards,
+    patches,
+    reactions,
+    async sendText(chatId, text) { texts.push({ chatId, text }); return { messageId: `om_text_${texts.length}` } },
+    async sendCard(chatId, card) {
+      // A real sendCard is a network round-trip; the delay is what the race needs.
+      await new Promise((resolve) => setTimeout(resolve, slowCardMs))
+      const messageId = `om_card_${cards.length + 1}`
+      cards.push({ chatId, card, messageId })
+      return { messageId }
+    },
+    async patchCard(messageId, card) { patches.push({ messageId, card }) },
+    async react(messageId, emoji) {
+      reactions.push({ kind: 'add', messageId, emoji })
+      return { reactionId: `re_${reactions.length}` }
+    },
+    async unreact(messageId, reactionId) { reactions.push({ kind: 'remove', messageId, reactionId }) },
+    async sendFile() { return { messageId: 'om_file' } },
+  }
+}
+
+function fakeChannel(answers = {}) {
+  const requests = []
+  return {
+    requests,
+    closed: false,
+    async request(method, params) {
+      requests.push({ method, params })
+      const answer = answers[method]
+      if (answer === undefined) throw new Error('unsupported-method')
+      return typeof answer === 'function' ? answer(params) : answer
+    },
+    notify() {},
+    write() {},
+  }
+}
+
+function makeRelay({ answers = {}, feishu = fakeFeishu() } = {}) {
+  const channel = fakeChannel(answers)
+  const config = {
+    allowedOpenIds: ['ou_me'],
+    seenMax: 2000,
+    cardPatchMinIntervalMs: 0,
+    quotaWarn: 900,
+    defaultWorkspace: process.env.TEMP,
+  }
+  return { relay: new Relay({ config, feishu, channel }), channel, feishu }
+}
+
+const event = (overrides = {}) => ({
+  messageId: 'om_user_1', chatId: 'oc_1', chatType: 'group', senderOpenId: 'ou_me',
+  createTimeMs: Date.now(), text: '你好', resources: [], unsupported: undefined, ...overrides,
+})
+
+// --- F2: one card per session, even when updates arrive back to back ---------
+
+test('cards: two concurrent updates for one session create exactly one card', async () => {
+  const { relay, feishu } = makeRelay()
+  const first = relay.applyCardUpdate({ sessionId: 's1', chatId: 'oc_1', card: { title: '运行中 · A' }, final: false })
+  // Lands while the first create is still in flight — this is the window that
+  // used to start a second create and leave the first card a permanent zombie.
+  const second = relay.applyCardUpdate({ sessionId: 's1', chatId: 'oc_1', card: { title: '结束 · A' }, final: true })
+  await Promise.all([first, second])
+  assert.equal(feishu.cards.length, 1, 'one card, not two')
+  assert.equal(relay.cards.get('s1').messageId, feishu.cards[0].messageId)
+  // The patch for the update that arrived mid-create is scheduled, not synchronous.
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.ok(feishu.patches.length >= 1, 'the update that arrived mid-create is rendered')
+  assert.ok(feishu.patches.every((patch) => patch.messageId === feishu.cards[0].messageId), 'always the one card')
+})
+
+test('cards: three concurrent updates still create one card', async () => {
+  const { relay, feishu } = makeRelay()
+  await Promise.all([
+    relay.applyCardUpdate({ sessionId: 's2', chatId: 'oc_1', card: { title: 'a' }, final: false }),
+    relay.applyCardUpdate({ sessionId: 's2', chatId: 'oc_1', card: { title: 'b' }, final: false }),
+    relay.applyCardUpdate({ sessionId: 's2', chatId: 'oc_1', card: { title: 'c' }, final: true }),
+  ])
+  assert.equal(feishu.cards.length, 1)
+})
+
+// --- F1: /status and /diag answer, and never ask the host for a method it lacks
+
+test('commands: /status replies without asking the host for a usage method', async () => {
+  const { relay, channel, feishu } = makeRelay({ answers: { resolveChat: { sessionId: 's1', sessionName: 'S' } } })
+  await relay.commandStatus({ chatId: 'oc_1' })
+  assert.equal(feishu.texts.length, 1)
+  assert.match(feishu.texts[0].text, /飞书连接：/)
+  assert.match(feishu.texts[0].text, /本群会话：S/)
+  assert.equal(channel.requests.some((request) => request.method === 'usage'), false, 'no phantom usage request')
+})
+
+test('commands: /diag replies with the host ping result', async () => {
+  const { relay, feishu } = makeRelay({ answers: { ping: { ok: true, side: 'plugin' } } })
+  await relay.commandDiag({ chatId: 'oc_1' })
+  assert.equal(feishu.texts.length, 1)
+  assert.match(feishu.texts[0].text, /宿主：通/)
+})
+
+test('commands: a command that throws still answers the group', async () => {
+  const { relay, feishu } = makeRelay({ answers: {} })
+  relay.onInbound({
+    event: { message: { message_id: 'om_cmd_1', chat_id: 'oc_1', chat_type: 'group', message_type: 'text', content: JSON.stringify({ text: '/status' }), create_time: String(Date.now()) }, sender: { sender_id: { open_id: 'ou_me' } } },
+  })
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  const reply = feishu.texts.find((item) => /这条没处理成功/.test(item.text))
+  assert.ok(reply !== undefined, 'the failure is visible in the chat, not only in the log')
+})
+
+// --- F5 + receipts: a refused delivery is a cross, never "accepted" ---------
+
+test('deliver: a host-side {ok:false} is a rejection, marked and explained', async () => {
+  const { relay, feishu, channel } = makeRelay({ answers: { deliver: { ok: false, error: 'session/writer-held' } } })
+  const inbound = event()
+  await relay.deliver(inbound, 's1', '你好')
+  assert.equal(feishu.texts.some((item) => /投递失败：session\/writer-held/.test(item.text)), true)
+  assert.deepEqual(feishu.reactions.at(-1), { kind: 'add', messageId: 'om_user_1', emoji: ACK.refused })
+  assert.equal(channel.requests.filter((request) => request.method === 'deliver').length, 1)
+})
+
+test('deliver: an accepted delivery is a check mark', async () => {
+  const { relay, feishu } = makeRelay({ answers: { deliver: { ok: true, flushed: true } } })
+  await relay.deliver(event(), 's1', '你好')
+  assert.deepEqual(feishu.reactions.at(-1), { kind: 'add', messageId: 'om_user_1', emoji: ACK.delivered })
+})
+
+test('deliver: an ipc timeout claims nothing — no cross, the OnIt comes off', async () => {
+  const { relay, feishu } = makeRelay({ answers: { deliver: () => Promise.reject(new Error('ipc-timeout')) } })
+  const inbound = event()
+  // The user's message already carries the "seen it" mark from onInbound.
+  await relay.mark(inbound, { emoji: ACK.received })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  await relay.deliver(inbound, 's1', '你好')
+  assert.equal(feishu.reactions.some((item) => item.emoji === ACK.refused), false, 'never a cross on an unknown outcome')
+  assert.equal(feishu.reactions.some((item) => item.kind === 'remove'), true, 'the received mark is taken off')
+  assert.equal(feishu.texts.some((item) => /没送进去/.test(item.text)), false, 'and it does not tell the user to re-send')
+})
+
+// --- receipts: the invisible drop paths -------------------------------------
+
+test('receipts: a stranger in a group is told why, in the group', async () => {
+  const { relay, feishu } = makeRelay()
+  relay.onInbound({
+    event: { message: { message_id: 'om_stranger', chat_id: 'oc_1', chat_type: 'group', message_type: 'text', content: JSON.stringify({ text: '你好' }), create_time: String(Date.now()) }, sender: { sender_id: { open_id: 'ou_other' } } },
+  })
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  assert.equal(feishu.texts.some((item) => /白名单/.test(item.text)), true)
+  assert.equal(feishu.reactions.length, 0, 'a stranger gets no mark on their message')
+})
+
+test('receipts: an unbound group is marked, and the sentence is throttled', async () => {
+  const { relay, feishu } = makeRelay({ answers: { resolveChat: { unmapped: true } } })
+  const inbound = event({ messageId: 'om_unbound' })
+  await relay.ack(inbound, (await import('../lib/receipt.js')).receiptFor({ route: 'unmapped' }))
+  assert.deepEqual(feishu.reactions.at(-1), { kind: 'add', messageId: 'om_unbound', emoji: ACK.refused })
+  assert.equal(feishu.texts.length, 1)
+  // A second message inside the throttle window: marked again, not re-explained.
+  const second = event({ messageId: 'om_unbound_2' })
+  await relay.ack(second, (await import('../lib/receipt.js')).receiptFor({ route: 'unmapped' }))
+  assert.equal(feishu.texts.length, 1, 'the text is throttled per chat')
+  assert.equal(feishu.reactions.filter((item) => item.kind === 'add').length, 2, 'the marks are not')
+})
+
+test('receipts: a reaction failure never breaks delivery', async () => {
+  const feishu = fakeFeishu()
+  feishu.react = async () => { throw new Error('231001 reaction failed') }
+  const { relay } = makeRelay({ answers: { deliver: { ok: true, flushed: true } }, feishu })
+  await relay.deliver(event(), 's1', '你好')  // must not throw
+})

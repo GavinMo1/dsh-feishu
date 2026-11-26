@@ -10,6 +10,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { isAckEmoji, ACK_EMOJI } from '../lib/receipt.js'
+
 /** Events the real client subscribes to. New-style card callbacks work over the long connection. */
 export const SUBSCRIBED_EVENTS = ['im.message.receive_v1', 'card.action.trigger']
 
@@ -98,6 +100,16 @@ export function credentialStopVerdict(credential) {
   if (credential === undefined || credential.ok === true) return undefined
   if (credential.kind === 'rejected') return { auth: true, reason: 'credential-invalid' }
   return { auth: false, reason: 'credential-unreachable' }
+}
+
+/** Refuse anything that is not one of the three documented acknowledgement emojis. */
+export function assertAckEmoji(emoji) {
+  if (!isAckEmoji(emoji)) {
+    // Fail here, loudly, instead of sending it and getting a `231001` back that
+    // reads like a permissions problem.
+    throw new Error(`feishu: "${String(emoji)}" is not an acknowledgement emoji (expected one of ${ACK_EMOJI.join(', ')})`)
+  }
+  return emoji
 }
 
 /**
@@ -268,6 +280,21 @@ function createMockClient({ dir, log }) {
     },
     async listChats() { return { chats: state.chats.map(({ chatId, name }) => ({ chatId, name })) } },
     async chatAlive(chatId) { return state.chats.some((chat) => chat.chatId === chatId) },
+    /** Acknowledge the user's own message with one of the three emojis. */
+    async react(messageId, emoji) {
+      assertAckEmoji(emoji)
+      const reactionId = `re_mock_${state.nextMessage++}`
+      state.reactions = state.reactions ?? []
+      state.reactions.push({ messageId, emoji, reactionId })
+      record('react', { messageId, emoji, reactionId })
+      return { reactionId }
+    },
+    async unreact(messageId, reactionId) {
+      if (state.reactions !== undefined) {
+        state.reactions = state.reactions.filter((item) => !(item.messageId === messageId && item.reactionId === reactionId))
+      }
+      record('unreact', { messageId, reactionId })
+    },
     async downloadResource({ messageId, fileKey, type, name }) {
       const target = path.join(dir, 'inbox', `${messageId}_${String(name).replace(/[^\w.-]/g, '_')}`)
       fs.mkdirSync(path.dirname(target), { recursive: true })
@@ -403,6 +430,18 @@ function createRealClient({ appId, appSecret, log, __base }) {
         return chatAliveVerdict({ error })
       }
       return chatAliveVerdict({ status: info?.data?.chat_status })
+    },
+    /** Acknowledge the user's own message with one of the three emojis. */
+    async react(messageId, emoji) {
+      assertAckEmoji(emoji)
+      const response = await base.im.v1.messageReaction.create({
+        path: { message_id: messageId },
+        data: { reaction_type: { emoji_type: emoji } },
+      })
+      return { reactionId: response?.data?.reaction_id }
+    },
+    async unreact(messageId, reactionId) {
+      await base.im.v1.messageReaction.delete({ path: { message_id: messageId, reaction_id: reactionId } })
     },
     async downloadResource({ messageId: sourceMessageId, fileKey, type, name }) {
       const response = await base.im.v1.messageResource.get({

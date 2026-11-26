@@ -508,12 +508,33 @@ class Bridge {
     return { ok: true, sessionName: row?.name ?? sessionId, flushed }
   }
 
+  /**
+   * Best-effort answer to "did this text reach the session?".
+   *
+   * It can only ever say YES with confidence. The host's `claim()` removes an
+   * inbox row at the top of the step, so a message that WAS delivered is gone
+   * from the queue long before a 15-second timeout could be probed — answering
+   * `false` there is a lie in the common case, and it used to make the bridge
+   * tell the user "这条没送进去，请重发一次" for a message that was already
+   * running (so the re-send executes the same instruction twice).
+   *
+   * So: `present: true` when the message is still queued, `present: null`
+   * (unknown) otherwise. No caller may read null as a failure.
+   */
   probeDeliver(sessionId, text) {
-    const agent = this.ctx.agents.get?.(sessionId)
-    const inbox = agent?.inbox
-    const pending = [...(inbox?.nextTurn ?? []), ...(inbox?.nextStep ?? [])]
-    const hit = pending.some((message) => JSON.stringify(message?.content ?? '').includes(text))
-    return { present: hit }
+    const agent = this.ctx.agents?.get?.(sessionId)
+    if (agent === undefined) return { present: null, reason: 'no-live-agent' }
+    const inbox = agent.inbox
+    if (inbox === undefined || inbox === null) return { present: null, reason: 'inbox-unreadable' }
+    const rows = [
+      ...(Array.isArray(inbox.nextTurn) ? inbox.nextTurn : []),
+      ...(Array.isArray(inbox.nextStep) ? inbox.nextStep : []),
+    ]
+    // Compare the visible TEXT of each queued message. The old version compared
+    // `JSON.stringify(content)` with the raw text, so any body containing a
+    // newline, a quote or a backslash could never match.
+    const hit = rows.some((message) => inboxText(message).includes(text))
+    return hit ? { present: true } : { present: null, reason: 'not-in-queue' }
   }
 
   async cancelTurn(sessionId) {
@@ -650,6 +671,20 @@ class Bridge {
       writeState(this.state.pending, { version: 1, pending: [] })
     } catch { /* ignore */ }
   }
+}
+
+/** The visible text of one queued inbox message: a plain string, or its text blocks. */
+function inboxText(message) {
+  const content = message?.content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  const parts = []
+  for (const block of content) {
+    if (typeof block === 'string') { parts.push(block); continue }
+    if (block?.type !== undefined && block.type !== 'text') continue
+    if (typeof block?.text === 'string') parts.push(block.text)
+  }
+  return parts.join('')
 }
 
 function codeOf(error) {

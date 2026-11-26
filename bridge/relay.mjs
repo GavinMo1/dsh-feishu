@@ -23,6 +23,7 @@ import { progressCard, questionCard, noticeCard, serialize, splitForText, trunca
 import { ChatRateLimiter } from '../lib/ratelimit.js'
 import { parseInbound, parseAnswerText, applyClick } from '../lib/commands.js'
 import { createFeishu, credentialStopVerdict, normalizeInbound, normalizeCardAction } from './feishu.mjs'
+import { receiptFor } from '../lib/receipt.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const EXIT_CONFIG = 2
@@ -206,6 +207,9 @@ class Relay {
     this.usage = { calls: 0 }
     this.staleDropped = 0
     this.stopping = false
+    // messageId -> { emoji, reactionId } for the acknowledgement we put on the
+    // user's own message, so `OnIt` can be taken off before `CheckMark` goes on.
+    this.reactions = new Map()
     // New messages and patches share ONE budget per chat: the ceiling is 5 QPS
     // per conversation, not per endpoint.
     this.limiter = new ChatRateLimiter({ qps: 4 })
@@ -424,21 +428,45 @@ class Relay {
 
   async applyCardUpdate(data) {
     const { sessionId, card, final } = data
-    const entry = this.cards.get(sessionId) ?? { messageId: undefined, card: undefined, lastPatchAt: 0, timer: undefined, dirty: false, chatId: data.chatId }
+    const entry = this.cards.get(sessionId) ?? { messageId: undefined, card: undefined, lastPatchAt: 0, timer: undefined, dirty: false, chatId: data.chatId, creating: undefined }
     entry.card = card
     entry.chatId = data.chatId ?? entry.chatId
     this.cards.set(sessionId, entry)
     if (entry.messageId === undefined) {
-      const built = progressCard(card)
-      const sent = await this.feishu.sendCard(entry.chatId, built)
-      entry.messageId = sent.messageId
-      entry.lastPatchAt = Date.now()
-      this.count('sendCard')
-      log('card-created', { sessionId, messageId: entry.messageId })
-      this.channel.notify('card/message', { sessionId, messageId: entry.messageId, chatId: entry.chatId })
+      // One create per session, ever. `messageId === undefined` was used as the
+      // "first card" latch, but it is only written back AFTER the send round-trip,
+      // so any update landing inside that window started a second create — and
+      // the first card then stayed a permanently frozen "运行中" in the chat,
+      // because the map keeps one entry and reconcile only expires that one.
+      if (entry.creating !== undefined) {
+        // A create is already in flight: bank this newer card and let the create
+        // finish render it, instead of sending a second card.
+        entry.dirty = true
+        await entry.creating
+        return
+      }
+      entry.creating = this.createCard(sessionId, entry, final === true)
+      try {
+        await entry.creating
+      } finally {
+        entry.creating = undefined
+      }
       return
     }
     this.schedulePatch(sessionId, final === true)
+  }
+
+  async createCard(sessionId, entry, immediate) {
+    const built = progressCard(entry.card)
+    const sent = await this.feishu.sendCard(entry.chatId, built)
+    entry.messageId = sent.messageId
+    entry.lastPatchAt = Date.now()
+    this.count('sendCard')
+    log('card-created', { sessionId, messageId: entry.messageId })
+    this.channel.notify('card/message', { sessionId, messageId: entry.messageId, chatId: entry.chatId })
+    // A newer card arrived while the create was in flight; it was folded into
+    // entry.card, so one patch brings the fresh card up to date.
+    if (entry.dirty === true) this.schedulePatch(sessionId, immediate)
   }
 
   schedulePatch(sessionId, immediate) {
@@ -547,6 +575,53 @@ class Relay {
 
   // ---- inbound
 
+  /**
+   * Put the acknowledgement for one inbound message on that message.
+   *
+   * Never throws and never blocks the caller: the Feishu event window is three
+   * seconds, and an acknowledgement is a courtesy, not part of delivery. A
+   * failure here is one log line.
+   * @param {{messageId: string, chatId: string}} event the normalized inbound event.
+   * @param {ReturnType<typeof receiptFor>} receipt what to show, or null for silence.
+   */
+  async ack(event, receipt) {
+    if (receipt === null || receipt === undefined) return
+    try {
+      if (typeof this.feishu.react !== 'function') return
+      const messageId = event.messageId
+      const previous = this.reactions.get(messageId)
+      if (receipt.replace !== undefined && previous !== undefined && previous.emoji === receipt.replace) {
+        try {
+          await this.feishu.unreact(messageId, previous.reactionId)
+        } catch (error) {
+          log('ack-unreact-failed', { messageId, detail: String(error && error.message) })
+        }
+        this.reactions.delete(messageId)
+      }
+      if (typeof receipt.emoji === 'string' && this.reactions.get(messageId)?.emoji !== receipt.emoji) {
+        const added = await this.feishu.react(messageId, receipt.emoji)
+        this.reactions.set(messageId, { emoji: receipt.emoji, reactionId: added?.reactionId })
+        // Bounded: the map only exists to take `OnIt` off again.
+        while (this.reactions.size > 200) {
+          const oldest = this.reactions.keys().next().value
+          this.reactions.delete(oldest)
+        }
+        log('ack-marked', { messageId, emoji: receipt.emoji })
+      }
+      if (typeof receipt.notice === 'string' && receipt.notice !== '') {
+        if (receipt.throttled === true) await this.hintOnce(event.chatId, receipt.notice)
+        else await this.sendNotice({ chatId: event.chatId, text: receipt.notice })
+      }
+    } catch (error) {
+      log('ack-failed', { messageId: event?.messageId, detail: String(error && error.message) })
+    }
+  }
+
+  /** Fire-and-forget wrapper: the inbound path must not await a reaction. */
+  mark(event, receipt) {
+    void this.ack(event, receipt)
+  }
+
   onInbound(data) {
     const event = normalizeInbound(data)
     if (event === null) {
@@ -557,12 +632,14 @@ class Relay {
     // group is refused exactly like a stranger in a private chat.
     if (!this.allowed.has(event.senderOpenId)) {
       log('denied', { openId: event.senderOpenId, chatId: event.chatId })
+      this.mark(event, receiptFor({ allowed: false, direct: event.chatType === 'p2p' }))
       return
     }
     // Disk-first de-duplication, before anything slow can happen.
     const verdict = this.seen.begin(event.messageId, event.createTimeMs)
     if (verdict === 'duplicate') {
       log('dup-dropped', { messageId: event.messageId })
+      // Silence on purpose: a platform redelivery must not earn a second mark.
       return
     }
     // An event older than the retention window is a retry so late that acting on
@@ -572,8 +649,17 @@ class Relay {
       log('stale-event-dropped', { messageId: event.messageId, ageMs: Date.now() - event.createTimeMs, total: this.staleDropped })
       return
     }
+    // "Seen it, working on it" — the user gets a signal before the first card
+    // exists, and the failure branches below take it back off.
+    this.mark(event, receiptFor({}))
     // Return immediately: the long-connection window is 3 seconds.
-    void this.dispatch(event).catch((error) => log('dispatch-failed', { messageId: event.messageId, detail: String(error && error.message) }))
+    void this.dispatch(event).catch((error) => {
+      const detail = String(error && error.message)
+      log('dispatch-failed', { messageId: event.messageId, detail })
+      // A command that blows up used to produce nothing at all in the group.
+      this.mark(event, receiptFor({ route: 'ok' }))
+      void this.sendNotice({ chatId: event.chatId, text: `这条没处理成功：${detail}` })
+    })
   }
 
   async dispatch(event) {
@@ -587,6 +673,9 @@ class Relay {
     const parsed = parseInbound(event.text)
     if (parsed.kind === 'command') {
       await this.runCommand(parsed, event)
+      // The command answered itself; the mark just says "this one is done" so the
+      // `OnIt` does not sit on the user's message forever.
+      this.mark(event, receiptFor({ delivery: 'accepted' }))
       return
     }
     const routed = await this.channel.request('resolveChat', { chatId: event.chatId })
@@ -595,14 +684,17 @@ class Relay {
       // copy puts one session's words into another session's transcript.
       await this.sendNotice({ chatId: event.chatId, text: '群映射表损坏了，桥现在拒绝路由。把 groups.json.bak 恢复成 groups.json 再重启 DSH。' })
       log('groups-unusable', { detail: routed.detail })
+      this.mark(event, receiptFor({ route: 'unusable' }))
       return
     }
     if (routed.unmapped === true) {
-      await this.hintOnce(event.chatId, '这个群还没接到 DSH 会话。私聊我发 `/bind <会话名>` 绑定一个。')
+      // The mark is per-message (never throttled); the sentence stays throttled.
+      this.mark(event, receiptFor({ route: 'unmapped' }))
       return
     }
     if (routed.state === 'closed') {
       await this.sendNotice({ chatId: event.chatId, text: '这个会话已经结束了。要接着用：`/rebind <会话名>`；要解除：`/unbind`。' })
+      this.mark(event, receiptFor({ route: 'closed' }))
       return
     }
     // An answer to a pending question is not a prompt.
@@ -624,34 +716,47 @@ class Relay {
       }
       text = [text, ...lines].filter((line) => line !== '').join('\n')
     }
-    if (text.trim() === '') return
+    if (text.trim() === '') {
+      this.mark(event, receiptFor({ empty: true }))
+      return
+    }
     await this.deliver(event, routed.sessionId, text)
   }
 
   async deliver(event, sessionId, text) {
     try {
-      await this.channel.request('deliver', {
+      const result = await this.channel.request('deliver', {
         sessionId, text, messageId: event.messageId, chatId: event.chatId, atMs: event.createTimeMs,
         senderOpenId: event.senderOpenId,
       })
-      log('deliver-accepted', { sessionId, messageId: event.messageId })
+      // The host reports a refusal as a NORMAL return ({ok:false}), not a throw.
+      // Ignoring that return value is how `deliver-accepted` used to be logged for
+      // a message that never entered any session.
+      if (result?.ok !== true) {
+        const code = String(result?.error ?? 'unknown')
+        log('deliver-rejected', { sessionId, messageId: event.messageId, code })
+        await this.sendNotice({ chatId: event.chatId, text: `投递失败：${code}` })
+        await this.ack(event, receiptFor({ delivery: 'rejected' }))
+        return
+      }
+      log('deliver-accepted', { sessionId, messageId: event.messageId, flushed: result.flushed === true })
+      await this.ack(event, receiptFor({ delivery: 'accepted' }))
     } catch (error) {
       const code = String(error && error.message)
       if (code === 'ipc-timeout') {
-        // Unknown, not failed: ask the Host whether the words actually landed.
-        try {
-          const probe = await this.channel.request('probeDeliver', { sessionId, text })
-          if (probe.present === true) {
-            log('deliver-confirmed-late', { sessionId, messageId: event.messageId })
-            return
-          }
-        } catch { /* fall through to the honest report */ }
-        log('deliver-lost', { sessionId, messageId: event.messageId })
-        await this.sendNotice({ chatId: event.chatId, text: '这条没送进去（桥没在 15 秒内应答）。请重发一次。' })
+        // No answer is not a failure, and there is no reliable second opinion:
+        // `probeDeliver` looks at `agent.inbox`, whose row the host's claim()
+        // removes at the top of the step — by the time a timeout could be probed
+        // (15 s later) the message is gone from the queue whether it was
+        // delivered or not. So this branch never claims a verdict: the received
+        // mark comes off and nothing is put in its place.
+        log('deliver-unknown', { sessionId, messageId: event.messageId, code })
+        await this.ack(event, receiptFor({ delivery: 'unknown' }))
         return
       }
       log('deliver-rejected', { sessionId, messageId: event.messageId, code })
       await this.sendNotice({ chatId: event.chatId, text: `投递失败：${code}` })
+      await this.ack(event, receiptFor({ delivery: 'rejected' }))
     }
   }
 
@@ -959,13 +1064,16 @@ class Relay {
 
   async commandStatus(event) {
     const routed = await this.channel.request('resolveChat', { chatId: event.chatId })
-    const usage = await this.channel.request('usage', {})
     const card = this.cards.get(routed.sessionId ?? '')
+    // Counters are the relay's own (`count()` on every Feishu call). Asking the
+    // host for a `usage` method it does not implement used to make /status and
+    // /diag answer nothing at all: the request rejected, dispatch threw, and the
+    // only trace was one `dispatch-failed` line.
     const lines = [
       `飞书连接：${this.feishu.mode === 'mock' ? 'mock（桩）' : '已连（长连接）'}`,
       `本群会话：${routed.unmapped === true ? '未绑定' : `${routed.sessionName}（${String(routed.sessionId).slice(0, 8)}）`}`,
       `进度卡：${card?.messageId ?? '无'}`,
-      `本月接口调用：${usage.calls ?? 0} / 预警 ${usage.warnAt ?? this.config.quotaWarn}`,
+      `本进程接口调用：${this.usage.calls} / 预警 ${this.config.quotaWarn}`,
       `去重表：${this.seen.size} 条 · 已丢弃过期事件 ${this.staleDropped} 条`,
     ]
     await this.sendNotice({ chatId: event.chatId, text: lines.join('\n') })
@@ -984,8 +1092,8 @@ class Relay {
   }
 
   async commandDiag(event) {
-    const usage = await this.channel.request('usage', {})
     const ping = await this.channel.request('ping', {}).catch((error) => ({ ok: false, error: String(error && error.message) }))
+    const usage = { ...this.usage, warnAt: this.config.quotaWarn }
     await this.sendNotice({ chatId: event.chatId, text: `宿主：${ping.ok === true ? '通' : `不通（${ping.error}）`}\n飞书：${this.feishu.mode}\n调用：${JSON.stringify(usage)}` })
   }
 }
@@ -1088,4 +1196,9 @@ async function main() {
   }
 }
 
-void main()
+// Exported for tests only: importing this module must not start a bridge, so
+// main() runs only when this file is the process entry point.
+export { Relay }
+
+const isEntryPoint = process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+if (isEntryPoint) void main()
