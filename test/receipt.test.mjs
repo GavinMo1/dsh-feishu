@@ -46,7 +46,7 @@ test('receipt: an unknown outcome puts no verdict on the user message', () => {
   // The host never answered: neither a check nor a cross may be claimed.
   const receipt = receiptFor({ delivery: 'unknown' })
   assert.equal(receipt.emoji, null, 'no mark')
-  assert.equal(receipt.replace, ACK.received, 'the OnIt comes off')
+  assert.equal(receipt.replace, ACK.received, 'the Typing comes off')
   assert.equal(receipt.notice, undefined, 'and nothing is asserted in words')
 })
 
@@ -56,12 +56,12 @@ test('receipt: a rejected delivery is a cross, a command is silent', () => {
 })
 
 test('receipt: every emoji comes from the documented enum', () => {
-  const allowed = ['OnIt', 'CheckMark', 'CrossMark']
+  const allowed = ['Typing', 'CheckMark', 'CrossMark']
   for (const emoji of Object.values(ACK)) assert.ok(allowed.includes(emoji), `${emoji} is a documented reaction key`)
   assert.deepEqual([...ACK_EMOJI], allowed)
   // The spelled-with-a-typo values must be refused before the request goes out
   // (Feishu answers 231001 at runtime, which reads like a permission problem).
-  assert.equal(isAckEmoji('onit'), false)
+  assert.equal(isAckEmoji('typing'), false)
   assert.equal(isAckEmoji('Checkmark'), false)
   assert.equal(isAckEmoji('OK'), false)
   assert.equal(isAckEmoji(undefined), false)

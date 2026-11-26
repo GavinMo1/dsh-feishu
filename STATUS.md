@@ -42,21 +42,21 @@ node test/smoke.mjs        (FEISHU_BRIDGE_STATE=<temp>)
 | 单群 5 QPS | `ChatRateLimiter`，新消息与 patch 同桶 | `cards.test.mjs` |
 | 多选 = form 根层 + checker + submit | `questionCard` 的 `multiSelect` 分支 | `cards.test.mjs`（断言 form 在根层、panel 内无 form、checker 有 name） |
 | 200 元素 / 5 表 / 30KB | `serialize` 守卫、`MAX_CARD_ELEMENTS` | `cards.test.mjs` |
-| 附件大小上限 | sendFileToChat 里先 statSync 再比 30 MB，超了报实际大小 | 代码审阅（mock 未造 30 MB 样本） |
+| 附件大小上限 | sendFileToChat 里先 statSync 再比 30 MB，超了报实际大小 | 代码审阅（mock 未造 30 MB 样本）；超限话术已改成「要我切成 N 段再发吗」，`relay.test.mjs` 用 33 MB 稀疏文件钉住 |
 
 ## 待决（我自己拿不准，不阻塞的部分已继续）
 
 1. **附件上传/下载的大小校验**：手册给了图片 10 MB / 文件 30 MB / 下载 100 MB，但 DSH 侧「超限时该回一句什么人话」没定。倾向：先按手册如实拒绝并报出实际大小（「这个文件 45 MB，超过飞书 30 MB 上限」），不做自动压缩。
 2. **合并转发（`im.v1.message.get` 取 children）**：按统筹裁决做保守实现 + 降级，但**未实测**，也没在 mock 里造样本。倾向：等真环境联调时补，代码先留 TODO 不做假实现。
 3. **`ctx.on(event, listener, prepend)` 第三参**：源码与 README 都表明 `prepend: true` 存在，但本插件没有真机验证过「桌面浏览器开着时问题只出现在飞书」。`listen()` 里做了三失败回两参并写日志。倾向：真环境第一件事就是验这条。
-4. ~~**`probeDeliver` 的判据**~~ → **0.1.4 已裁：这个判据测不出东西，已降级为「只答是，不答否」**。宿主的 `claim()` 在 `preStep` 第一行就把 inbox 行移出队列，而 probe 只在 IPC 超时 15 秒后才被调用——**真正送到的路径上它必然看不到那行**，旧实现返回 `present:false` 等于把「已送达」报成「丢了」，用户会重发、同一指令跑两遍。现在 `probeDeliver` 只在**还留在队列里**时回 `present:true`，其余一律 `present:null` + `reason`，relay **不再用它判回执**（0.1.4 起 `CheckMark` 只由宿主 `deliver` 的 `ok:true` 触发，`CrossMark` 只由确认的失败触发，问不到就什么都不挂）。顺带修了 `JSON.stringify(content).includes(text)` 的假阴性：多行/带引号的正文以前永远匹配不到，现在按块的可见文本比对。
+4. ~~**`probeDeliver` 的判据**~~ → **0.1.4 已裁：这个判据测不出东西，已降级为「只答是，不答否」**。宿主的 `claim()` 在 `preStep` 第一行就把 inbox 行移出队列，而 probe 只在 IPC 超时 15 秒后才被调用——**真正送到的路径上它必然看不到那行**，旧实现返回 `present:false` 等于把「已送达」报成「丢了」，用户会重发、同一指令跑两遍。现在 `probeDeliver` 只在**还留在队列里**时回 `present:true`，其余一律 `present:null` + `reason`，relay **不再用它判回执**（0.1.4 起 `CheckMark` 只由宿主 `deliver` 的 `ok:true` 触发，`CrossMark` 只由确认的失败触发，问不到就什么都不挂）。顺带修了 `JSON.stringify(content).includes(text)` 的假阴性：多行/带引号的正文以前永远匹配不到，现在按块的可见文本比对。**现在它是没人调用的死代码**；下一步若要做「超时也能正面确认」，需要宿主侧投递账本（见 `decisions.md` E4）。
 5. **群名与飞书群改名**：`/rename` 只改映射里的显示名，不改飞书群名（要 `im:chat:update` 权限）。倾向：一期不申请该权限。
 
 ## 已知未做（清单 A 里还没落地的）
 
 - 附件双向：收已实现（图片/文件/视频/动图 + 音频固定拒绝），**发文件（`sendFile`）只实现了客户端方法，没有 `/send` 命令**；
 - 模型/上下文卡（`/status` 只有连接态与用量，没有模型名与上下文百分比）；
-- 合并转发展开；
+- 合并转发展开（决定：一期不做，见 `decisions.md` E5-4）；
 - 额度用完提示（只有 `quota_warn` 计数，没有到阈值时的主动提醒）；
 - 群生命周期里的「机器人被移出群」检测（`chatAlive` 有，但没在发送失败时标 `dead`）。
 
@@ -99,13 +99,13 @@ node test/smoke.mjs        (FEISHU_BRIDGE_STATE=<temp>)
 | F1 `/status`、`/diag` 群里零回复 | `relay.mjs` 向宿主请求 `usage`，宿主 `handlers()` 里没有这个方法 → `unsupported-method` → `dispatch()` 抛错 → 只留一行 `dispatch-failed` | 两个命令改用 **relay 自己的计数器**（`this.usage` / `this.count()`），不再向宿主借；并且 `dispatch-failed` 现在会在群里回一句「这条没处理成功：<detail>」 | `relay.test.mjs` 的 `/status`、`/diag`、`a command that throws still answers the group` |
 | F2 一个回合两张卡，多出那张永久僵尸 | `entry.messageId === undefined` 当「第一张卡」的哨兵，但 `await sendCard` 之后才回写，往返里第二条 update 会再建一张 | in-flight 门闩：`entry.creating` 存住创建中的 promise，第二次 update 只置 `dirty` 并等同一个 promise，创建完成后补一次 patch | `relay.test.mjs` 的两条并发用例（2 次 / 3 次并发各只建 1 张卡） |
 | F3 `probeDeliver` 会说反话 | 判据查 `agent.inbox`，而宿主 `claim()` 在 `preStep` 第一行就移走该行；probe 在 15 秒后才跑 → 已送达必然报「没送到」 | 见「待决」第 4 条：改成只答 `true`、否则 `null`，relay 不再用它判回执 | `plugin.test.mjs` 的 `probeDeliver: a confident yes when queued, never a lying "no"` 与多行正文用例 |
-| F4 被丢弃的消息零提示 | 五条丢弃路径都只有日志 | 三态 emoji 回执（`OnIt` → `CheckMark` / `CrossMark`）+ 拒绝类一句原因，`lib/receipt.js` 纯函数决定，`relay.ack()` 执行；**回执永不阻塞、永不抛出** | `receipt.test.mjs` 十条矩阵 + `relay.test.mjs` 的四条回执用例 |
+| F4 被丢弃的消息零提示 | 五条丢弃路径都只有日志 | 三态 emoji 回执（`Typing` → `CheckMark` / `CrossMark`）+ 拒绝类一句原因，`lib/receipt.js` 纯函数决定，`relay.ack()` 执行；**回执永不阻塞、永不抛出** | `receipt.test.mjs` 十条矩阵 + `relay.test.mjs` 的四条回执用例 |
 | F5 `deliver-accepted` 会撒谎 | `relay.mjs` 把宿主 `deliver` 的返回值丢了，`{ok:false}` 是**正常返回**不是抛错 | 接住返回值：`ok !== true` → `deliver-rejected` + 群里一句「投递失败：<code>」+ `CrossMark` | `relay.test.mjs` 的 `a host-side {ok:false} is a rejection` |
 
 **回执的判据边界（写死在这里，别改回去）**：
 - `CheckMark` **只**由「宿主确认收下」触发（`deliver` 返回 `ok:true`）；
 - `CrossMark` **只**由「确认失败」触发（宿主 `ok:false`、或群未绑定/会话已关闭/内容为空这类确定性拒绝）；
-- **任何「问不到」的情形都不挂任何标记**（15 秒 IPC 超时 → 把 `OnIt` 取下来，留白，不写「没送进去」）；
+- **任何「问不到」的情形都不挂任何标记**（15 秒 IPC 超时 → 把 `Typing` 取下来，留白，不写「没送进去」）；
 - 陌生人在**群里**回一句「发送者不在白名单」，在**私聊**保持完全静默（不能让人探出桥存在）；
 - 平台重推（`dup-dropped`）与过期事件（`stale-event-dropped`）**不给回执**，否则重试风暴会变成表情风暴。
 
@@ -131,3 +131,19 @@ node test/smoke.mjs        (FEISHU_BRIDGE_STATE=<temp>)
 - `text_size: 'notation'` 与折叠面板默认收起：只过了单测。若发卡报 `230099`，删 `subtle()` 里的 `text_size` 即回滚。
 - 回答卡的观感（标题取第一句是否够贴切、表格组件在手机上的宽度、多段回答的 `（1/2）` 后缀）。
 - 时长文案（`12 秒` / `1 分 5 秒`）在真机上的位置——它在标题里，实际是给"这轮跑了多久"一个数。
+
+## 0.1.6 —— 附件线路、合并转发、dead 状态、回执表情（2026-11-26）
+
+来源：`decisions.md` §执行清单（E1 / E2 / E5-1 / E6-0）+ 真机上撞到的两条。
+
+| 项 | 根因 | 修法 | 钉住它的测试 |
+|---|---|---|---|
+| 附件超限只会说「没发」 | 30 MiB 硬上限 + 一句拒绝就断 | 保留 30 MiB（飞书硬限制，**不做配置**），话术改成「要我切成 N 段（每段 ≤20 MB）再发吗？」；切不切由用户回一句决定 | `relay.test.mjs` 的 `a 33 MB file is offered as two pieces instead of just refused`（33 MB 稀疏文件） |
+| 合并转发只剩 `[merge_forward]` | `normalizeInbound` 的兜底把类型名丢给模型 | `merge_forward` 单独一支，回一句「读不到里面的内容，请逐条转发或复制文字」。**不做展开**（要 `im:message.group_msg` 权限，子消息附件永远读不到 234043） | `feishu.test.mjs` 的 `a merged-forward message says what it is`（只断言前缀） |
+| `dead` 从不出现 | `DEAD` 常量与 `setState` 都在，生产代码从不调用 → 移出机器人后仍在往死群发卡 | 新增宿主通道方法 `markChatDead`；relay 的**发送失败 catch（`sendFileToChat` / 结果卡 / 结果文本 / 结果文件 / `sendNotice` / `flushPatch`）** 与 `/bind` 的 `chat-gone` 分支各接一行，**只在飞书确认「群没了」的码上**标（限流/抖动不标）；只标带 `sessionId` 的调用点（不带的是可接受降级） | `relay.test.mjs` 三条（gone 码 → 标；限流 → 不标；无 sessionId → 不标）+ `plugin.test.mjs` 的 `markChatDead closes the row and persists it` |
+| 群里的图片下载必然失败 | relay 向宿主请求 `downloadResource`，而宿主 `handlers()` 里从来没有这个方法 → NDJSON 回 `unsupported-method`，被写成「可能缺 im:resource 权限」 | **下载改由桥自己的飞书客户端做**（`relay.downloadAttachment` → `feishu.downloadResource` → 落盘到 `files().inbox`）。错误文案去掉权限猜测，只报真实原因 | `relay.test.mjs` 两条（图片进 inbox 且**不再请求宿主方法**；失败文案不含 `unsupported-method` / `im:resource`） |
+| 「收到」的表情不好看 | `OnIt` 是戴眼镜的怪表情 | 换成 **`Typing`**（语义就是「正在处理」，不是人脸）。**真凭据实测**：`Typing` create/delete 均 `code=0`，`Eyes` 回 `231001`，`OK` 可用（记为备选） | `receipt.test.mjs` 的白名单用例 + `feishu.test.mjs` 的拼写拒绝用例 |
+
+**为什么附件那条只有图片出问题、文件没事**：文件走的是**出站**（`present` → `file/send` → `relay.sendFileToChat` → `feishu.sendFile`），全程只在桥这一侧；而**入站**图片/文件走的是 relay→宿主的 IPC 请求，那条线上宿主少了方法。方向写反了，不是权限问题。
+
+**`im:resource` 的实测结论**：用租户 token 打两个故意写错的资源地址——`GET /im/v1/messages/:id/resources/no_such_key` 回 `234003 File not in msg.`、`GET /im/v1/images/no_such_image_key` 回 `234001 Invalid request param.`。**都是参数校验错，不是权限错**（权限不足会是 99991672 一类），所以 scope 在，旧文案「可能缺 im:resource 权限」是误导，已删。

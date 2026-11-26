@@ -18,6 +18,7 @@ import {
   createStderrSdkLogger,
   credentialStopVerdict,
   feishuErrorCode,
+  normalizeInbound,
   tokenVerdict,
   verifyCredentialWith,
 } from '../bridge/feishu.mjs'
@@ -169,11 +170,11 @@ test('the SDK logger writes to stderr, never to stdout', () => {
 
 test('reactions: the real client adds and removes one acknowledgement', async () => {
   const { client, calls } = realClient()
-  const added = await client.react('om_1', 'OnIt')
+  const added = await client.react('om_1', 'Typing')
   assert.equal(added.reactionId, 're_1')
   const create = calls.find((call) => call.kind === 'messageReaction.create')
   assert.deepEqual(create.payload.path, { message_id: 'om_1' })
-  assert.deepEqual(create.payload.data, { reaction_type: { emoji_type: 'OnIt' } })
+  assert.deepEqual(create.payload.data, { reaction_type: { emoji_type: 'Typing' } })
   await client.unreact('om_1', 're_1')
   const removed = calls.find((call) => call.kind === 'messageReaction.delete')
   assert.deepEqual(removed.payload.path, { message_id: 'om_1', reaction_id: 're_1' })
@@ -181,12 +182,12 @@ test('reactions: the real client adds and removes one acknowledgement', async ()
 
 test('reactions: a misspelled emoji is refused before the request goes out', async () => {
   const { client, calls } = realClient()
-  for (const wrong of ['onit', 'Checkmark', 'CrossMarked', 'OK', '']) {
+  for (const wrong of ['typing', 'Checkmark', 'CrossMarked', 'OK', '']) {
     await assert.rejects(() => client.react('om_1', wrong), /not an acknowledgement emoji/)
   }
   assert.equal(calls.some((call) => call.kind === 'messageReaction.create'), false)
   // The three documented keys are accepted.
-  for (const right of ['OnIt', 'CheckMark', 'CrossMark']) await client.react('om_1', right)
+  for (const right of ['Typing', 'CheckMark', 'CrossMark']) await client.react('om_1', right)
   assert.equal(calls.filter((call) => call.kind === 'messageReaction.create').length, 3)
 })
 
@@ -198,4 +199,13 @@ test('reactions: the mock client records add and remove', async () => {
   await client.unreact('om_9', reactionId)
   assert.equal(client.dump().reactions.length, 0)
   await assert.rejects(() => client.react('om_9', 'nope'), /not an acknowledgement emoji/)
+})
+
+test('inbound: a merged-forward message says what it is, not a bare type name', () => {
+  const normalized = normalizeInbound({
+    message: { message_id: 'om_mf', chat_id: 'oc_1', message_type: 'merge_forward', content: 'Merged and Forwarded Message' },
+  })
+  // Only the prefix is asserted: the wording can change, the fact that the model
+  // gets a sentence instead of "[merge_forward]" cannot.
+  assert.ok(normalized.text.startsWith('[合并转发]'))
 })

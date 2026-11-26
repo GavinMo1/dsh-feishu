@@ -5,9 +5,16 @@
 // against a recording fake Feishu client and a scripted channel.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+// Keep every byte these tests write out of the live bridge state directory.
+process.env.FEISHU_BRIDGE_STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-relay-state-'))
 
 import { Relay } from '../bridge/relay.mjs'
 import { ACK } from '../lib/receipt.js'
+import { files } from '../lib/paths.js'
 
 function fakeFeishu({ slowCardMs = 5 } = {}) {
   const texts = []
@@ -143,7 +150,7 @@ test('deliver: an accepted delivery is a check mark', async () => {
   assert.deepEqual(feishu.reactions.at(-1), { kind: 'add', messageId: 'om_user_1', emoji: ACK.delivered })
 })
 
-test('deliver: an ipc timeout claims nothing — no cross, the OnIt comes off', async () => {
+test('deliver: an ipc timeout claims nothing — no cross, the Typing comes off', async () => {
   const { relay, feishu } = makeRelay({ answers: { deliver: () => Promise.reject(new Error('ipc-timeout')) } })
   const inbound = event()
   // The user's message already carries the "seen it" mark from onInbound.
@@ -233,4 +240,78 @@ test('result: a later card failing says so instead of repeating the answer', asy
   assert.equal(feishu.cards.length, 1, 'the first piece is already in the chat')
   assert.equal(feishu.texts.length, 1, 'one line of explanation, not the whole answer again')
   assert.match(feishu.texts[0].text, /第 2 段/)
+})
+
+// --- 0.1.6: attachments --------------------------------------------------------
+
+test('attachments: an inbound image is downloaded by the bridge, not the host', async () => {
+  const feishu = fakeFeishu()
+  feishu.downloadResource = async ({ messageId, fileKey }) => ({ buffer: Buffer.from(`${fileKey}:bytes`), name: 'shot.png' })
+  const { relay, channel } = makeRelay({ feishu })
+  const inbound = event({ messageId: 'om_img', resources: [{ fileKey: 'img_k', type: 'image', name: 'shot.png' }] })
+  const saved = await relay.downloadAttachment(inbound, inbound.resources[0])
+  assert.equal(fs.readFileSync(saved.path, 'utf8'), 'img_k:bytes')
+  assert.match(saved.path, /inbox/, 'the bytes land in the shared inbox directory')
+  assert.equal(channel.requests.some((request) => request.method === 'downloadResource'), false,
+    'the host is not asked for a download method it does not have')
+})
+
+test('attachments: a failed download reads as a failure, not as a channel error', async () => {
+  const feishu = fakeFeishu()
+  feishu.downloadResource = async () => { throw new Error('234023: resource not found') }
+  const { relay, channel } = makeRelay({ feishu, answers: { resolveChat: { sessionId: 's1', sessionName: 'S' }, deliver: { ok: true } } })
+  await relay.dispatch(event({ messageId: 'om_img_fail', text: '这张图里是什么', resources: [{ fileKey: 'k', type: 'image', name: 'x.png' }] }))
+  const delivered = channel.requests.find((request) => request.method === 'deliver')
+  assert.ok(delivered !== undefined)
+  assert.match(delivered.params.text, /\[image 下载失败：234023/)
+  assert.doesNotMatch(delivered.params.text, /unsupported-method/, 'no channel error leaks into the chat')
+  assert.doesNotMatch(delivered.params.text, /im:resource/, 'and no guessed permission is blamed')
+})
+
+test('attachments: a 33 MB file is offered as two pieces instead of just refused', async () => {
+  const { relay, feishu } = makeRelay()
+  const big = path.join(os.tmpdir(), `feishu-big-${Date.now()}.bin`)
+  const fd = fs.openSync(big, 'w')
+  fs.writeSync(fd, Buffer.from([0]), 0, 1, 33 * 1024 * 1024)
+  fs.closeSync(fd)
+  await relay.sendFileToChat({ sessionId: 's1', chatId: 'oc_1', filePath: big, name: 'big.bin' })
+  const notice = feishu.texts.at(-1)
+  assert.match(notice.text, /超过飞书 30 MB 上限/)
+  assert.match(notice.text, /切成 2 段/)
+  assert.equal(feishu.cards.length, 0, 'nothing was uploaded')
+})
+
+// --- 0.1.6: a dead chat is only declared dead by Feishu ------------------------
+
+const feishuError = (code) => {
+  const error = new Error(`feishu code ${code}`)
+  error.response = { data: { code } }
+  return error
+}
+
+test('dead chat: a send failure with a gone code marks the binding dead', async () => {
+  const feishu = fakeFeishu()
+  feishu.sendText = async () => { throw feishuError(232006) }
+  const { relay, channel } = makeRelay({ feishu })
+  await relay.sendNotice({ sessionId: 's1', chatId: 'oc_1', text: 'hi' })
+  const mark = channel.requests.find((request) => request.method === 'markChatDead')
+  assert.ok(mark !== undefined, 'the host is told to close the binding')
+  assert.deepEqual(mark.params, { sessionId: 's1', reason: 'send-failed' })
+})
+
+test('dead chat: a rate limit never marks anything dead', async () => {
+  const feishu = fakeFeishu()
+  feishu.sendText = async () => { throw feishuError(99991400) }
+  const { relay, channel } = makeRelay({ feishu })
+  await relay.sendNotice({ sessionId: 's1', chatId: 'oc_1', text: 'hi' })
+  assert.equal(channel.requests.some((request) => request.method === 'markChatDead'), false)
+})
+
+test('dead chat: a notice without a session tells the host nothing', async () => {
+  const feishu = fakeFeishu()
+  feishu.sendText = async () => { throw feishuError(232006) }
+  const { relay, channel } = makeRelay({ feishu })
+  await relay.sendNotice({ chatId: 'oc_1', text: 'hi' })
+  assert.equal(channel.requests.some((request) => request.method === 'markChatDead'), false,
+    'no sessionId, so no binding to close')
 })

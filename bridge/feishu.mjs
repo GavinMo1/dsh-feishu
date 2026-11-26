@@ -170,6 +170,14 @@ export function normalizeInbound(data) {
     // one gesture away, and silence reads as "it is listening".
     text = ''
     unsupported = 'audio'
+  } else if (messageType === 'merge_forward') {
+    // The content of a merged-forward message is the fixed string
+    // "Merged and Forwarded Message" — not JSON. Its children live behind a
+    // second call (GET /open-apis/im/v1/messages/:id, matched by
+    // `upper_message_id`) plus the group-message permission this app does not
+    // hold, and files inside can never be downloaded (234043). Say that,
+    // instead of handing the model a bare type name.
+    text = '[合并转发] 这是一条合并转发，我读不到里面的内容——请逐条转发，或把文字复制过来。'
   } else {
     text = `[${messageType || '未知消息'}]`
   }

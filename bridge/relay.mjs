@@ -22,7 +22,7 @@ import { files } from '../lib/paths.js'
 import { progressCard, questionCard, noticeCard, resultCards, gistOf, serialize, splitForText, truncateBytes, TEXT_BYTE_LIMIT } from '../lib/cards.js'
 import { ChatRateLimiter } from '../lib/ratelimit.js'
 import { parseInbound, parseAnswerText, applyClick } from '../lib/commands.js'
-import { createFeishu, credentialStopVerdict, normalizeInbound, normalizeCardAction } from './feishu.mjs'
+import { createFeishu, credentialStopVerdict, chatAliveVerdict, normalizeInbound, normalizeCardAction } from './feishu.mjs'
 import { receiptFor } from '../lib/receipt.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -208,7 +208,7 @@ class Relay {
     this.staleDropped = 0
     this.stopping = false
     // messageId -> { emoji, reactionId } for the acknowledgement we put on the
-    // user's own message, so `OnIt` can be taken off before `CheckMark` goes on.
+    // user's own message, so `Typing` can be taken off before `CheckMark` goes on.
     this.reactions = new Map()
     // New messages and patches share ONE budget per chat: the ceiling is 5 QPS
     // per conversation, not per endpoint.
@@ -413,7 +413,11 @@ class Relay {
     try {
       const stat = fs.statSync(filePath)
       if (stat.size > MAX_UPLOAD_BYTES) {
-        await this.sendNotice({ chatId: target, text: `这个文件 ${formatSize(stat.size)}，超过飞书 30 MB 上限，没发。` })
+        // 30 MB is Feishu's own ceiling for im/v1/files and there is no chunked
+        // upload on the IM side, so the only way through is several messages.
+        // 20 MB leaves room under the limit and needs no explanation.
+        const parts = Math.ceil(stat.size / (20 * 1024 * 1024))
+        await this.sendNotice({ chatId: target, text: `这个文件 ${formatSize(stat.size)}，超过飞书 30 MB 上限，没发。要我切成 ${parts} 段（每段 ≤20 MB）再发吗？` })
         return
       }
       await this.limiter.take(target)
@@ -422,8 +426,19 @@ class Relay {
       log('file-sent', { sessionId, filePath, bytes: stat.size })
     } catch (error) {
       log('file-send-failed', { sessionId, filePath, detail: String(error && error.message) })
+      await this.noteSendFailure(sessionId, error)
       await this.sendNotice({ chatId: target, text: `文件没发出去：${String(error && error.message)}` })
     }
+  }
+
+  /**
+   * A send failure only closes the binding when Feishu said the chat ITSELF is
+   * gone. A rate limit or a blip must not mark a live group dead.
+   */
+  async noteSendFailure(sessionId, error) {
+    if (sessionId === undefined || sessionId === null) return
+    if (chatAliveVerdict({ error }) !== false) return
+    await this.channel.request('markChatDead', { sessionId, reason: 'send-failed' }).catch(() => {})
   }
 
   async applyCardUpdate(data) {
@@ -497,7 +512,34 @@ class Relay {
       log('card-patched', { sessionId, messageId: entry.messageId })
     } catch (error) {
       log('card-patch-failed', { sessionId, detail: String(error && error.message) })
+      await this.noteSendFailure(sessionId, error)
     }
+  }
+
+  /**
+   * Download one inbound attachment into this machine's inbox directory.
+   *
+   * The bridge owns the Feishu client, so this is the bridge's job: the relay used
+   * to ask the host for a `downloadResource` method, the host does not implement
+   * one, and every picture arrived as `[image 下载失败：unsupported-method——可能缺
+   * im:resource 权限]` — a channel error dressed up as a permissions problem.
+   *
+   * @returns {Promise<{path: string}>} where the bytes landed.
+   */
+  async downloadAttachment(event, resource) {
+    this.count('downloadResource')
+    const result = await this.feishu.downloadResource({
+      messageId: event.messageId, fileKey: resource.fileKey, type: resource.type, name: resource.name,
+    })
+    if (typeof result?.path === 'string' && result.path !== '') return { path: result.path }
+    if (result?.buffer === undefined) throw new Error('飞书没有返回内容')
+    const dir = files().inbox
+    fs.mkdirSync(dir, { recursive: true })
+    const safeName = String(resource.name ?? 'file').replace(/[^\w.-]/g, '_')
+    const target = path.join(dir, `${event.messageId}_${safeName}`)
+    fs.writeFileSync(target, result.buffer)
+    log('resource-downloaded', { messageId: event.messageId, type: resource.type, bytes: result.buffer.length })
+    return { path: target }
   }
 
   async sendResult({ sessionId, text, chatId }) {
@@ -551,6 +593,7 @@ class Relay {
         await this.feishu.sendCard(chatId, card)
       } catch (error) {
         log('result-card-failed', { sessionId, part: index + 1, of: cards.length, detail: String(error && error.message) })
+        await this.noteSendFailure(sessionId, error)
         if (index === 0) return false
         await this.sendNotice({ sessionId, chatId, text: `这段回答的第 ${index + 1} 段（共 ${cards.length} 段）没发出去。` })
         return true
@@ -572,6 +615,7 @@ class Relay {
       if (chunks.length > 1) log('result-split', { sessionId, chunks: chunks.length })
     } catch (error) {
       log('result-send-failed', { sessionId, detail: String(error && error.message) })
+      await this.noteSendFailure(sessionId, error)
     }
   }
 
@@ -593,6 +637,7 @@ class Relay {
       log('result-as-file', { sessionId, bytes, path: filePath })
     } catch (error) {
       log('result-file-failed', { sessionId, detail: String(error && error.message) })
+      await this.noteSendFailure(sessionId, error)
       // Last resort: a truncated message beats silence.
       const fallback = truncateBytes(body, RESULT_FILE_PREVIEW_BYTES * 4).text
       try {
@@ -613,6 +658,9 @@ class Relay {
       await this.feishu.sendText(target, String(text))
     } catch (error) {
       log('notice-send-failed', { detail: String(error && error.message) })
+      // Only call sites that know their session can close a binding; the rest keep
+      // the old behaviour rather than reaching for a sessionId they do not have.
+      await this.noteSendFailure(sessionId, error)
     }
   }
 
@@ -648,7 +696,7 @@ class Relay {
       if (typeof receipt.emoji === 'string' && this.reactions.get(messageId)?.emoji !== receipt.emoji) {
         const added = await this.feishu.react(messageId, receipt.emoji)
         this.reactions.set(messageId, { emoji: receipt.emoji, reactionId: added?.reactionId })
-        // Bounded: the map only exists to take `OnIt` off again.
+        // Bounded: the map only exists to take `Typing` off again.
         while (this.reactions.size > 200) {
           const oldest = this.reactions.keys().next().value
           this.reactions.delete(oldest)
@@ -721,7 +769,7 @@ class Relay {
     if (parsed.kind === 'command') {
       await this.runCommand(parsed, event)
       // The command answered itself; the mark just says "this one is done" so the
-      // `OnIt` does not sit on the user's message forever.
+      // `Typing` does not sit on the user's message forever.
       this.mark(event, receiptFor({ delivery: 'accepted' }))
       return
     }
@@ -753,12 +801,14 @@ class Relay {
       const lines = []
       for (const resource of event.resources) {
         try {
-          const saved = await this.channel.request('downloadResource', {
-            messageId: event.messageId, fileKey: resource.fileKey, type: resource.type, name: resource.name,
-          })
+          const saved = await this.downloadAttachment(event, resource)
           lines.push(describeAttachment(resource, saved.path))
         } catch (error) {
-          lines.push(`[${resource.type} 下载失败：${String(error && error.message)}——可能缺 im:resource 权限]`)
+          // No "可能缺 im:resource 权限" here: the download goes through the
+          // bridge's own Feishu client now, so a failure is a real failure with a
+          // real reason, and guessing at a scope just sends people to the wrong
+          // console page.
+          lines.push(`[${resource.type} 下载失败：${String(error && error.message)}]`)
         }
       }
       text = [text, ...lines].filter((line) => line !== '').join('\n')
@@ -1018,6 +1068,10 @@ class Relay {
       }
       // alive === false: Feishu said the chat is gone — fall through and make a new one.
       log('chat-gone', { sessionId: match.sessionId, chatId: existing.chatId })
+      // Close the old row before the new binding replaces it: the plugin skips
+      // card updates and announcements for a DEAD row, so the dead chat stops
+      // being written to in the window between here and /bind finishing.
+      await this.channel.request('markChatDead', { sessionId: match.sessionId, reason: 'chat-gone' }).catch(() => {})
     }
     const chat = await this.feishu.createChat({ name: `DSH · ${match.title}`, ownerOpenId: this.config.ownerOpenId })
     this.count('createChat')

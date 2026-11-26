@@ -468,3 +468,14 @@ test('groups: an unusable table refuses routing and refuses to be overwritten by
   assert.equal(bound.error, 'groups-unusable', 'a bind must not overwrite the damaged table')
   assert.equal(bridge.persistGroups(), false)
 })
+test('bindings: markChatDead closes the row and persists it', () => {
+  const ctx = fakeCtx()
+  const bridge = makeBridge(ctx)
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  assert.equal(bridge.groups.entryForSession('sess-a').state, 'live')
+  const result = bridge.handlers().markChatDead({ sessionId: 'sess-a', reason: 'send-failed' })
+  assert.equal(result.ok, true)
+  // DEAD is what the three readers in index.js act on (card updates, announce,
+  // question claims) — until 0.1.6 nothing ever wrote it.
+  assert.equal(bridge.groups.entryForSession('sess-a').state, 'dead')
+})

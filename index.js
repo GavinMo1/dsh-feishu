@@ -417,6 +417,15 @@ class Bridge {
       bindSession: ({ sessionId, chatId, name }) => this.bindSession(sessionId, chatId, name),
       unbindSession: ({ sessionId }) => ({ ok: this.groups.unbind(sessionId) && this.persistGroups() }),
       renameBinding: ({ sessionId, name }) => ({ ok: this.groups.setName(sessionId, name) && this.persistGroups() }),
+      // The relay is the half that talks to Feishu, so it is the half that knows a
+      // chat is gone. Until now nothing ever wrote DEAD, so the three readers in
+      // this file (card updates, announce, question claims) never saw one.
+      markChatDead: ({ sessionId, reason }) => {
+        this.groups.setState(sessionId, DEAD)
+        const ok = this.persistGroups()
+        log('chat-dead', { sessionId, reason, persisted: ok })
+        return { ok }
+      },
       createSession: ({ title }) => this.createSession(title),
       deliver: (params) => this.deliver(params),
       probeDeliver: ({ sessionId, text }) => this.probeDeliver(sessionId, text),
