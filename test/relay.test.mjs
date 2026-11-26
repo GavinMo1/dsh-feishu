@@ -256,8 +256,8 @@ test('question: a timed-out card says it went back to the desktop, never "cancel
   const patch = feishu.patches.at(-1)
   const body = JSON.stringify(patch.card)
   // The host re-draws the question on the desktop, so the question is NOT over.
-  assert.match(body, /已交回电脑/)
-  assert.doesNotMatch(body, /取消/, 'a sentence must not describe a state that does not exist')
+  assert.match(body, /已改回桌面作答/)
+  assert.doesNotMatch(body, /已失效/, 'a sentence must not describe a state that does not exist')
 })
 
 test('question: an answer from the desktop is what the card says', async () => {
@@ -651,3 +651,4 @@ test('compact: the "no such command" sentence states the fact and names no plugi
   // Naming plugins here once sent people to "enable" rows that were already working.
   assert.doesNotMatch(text, /compaction-basic|command-compact/)
 })
+

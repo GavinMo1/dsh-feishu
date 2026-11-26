@@ -124,12 +124,13 @@ test('CASE questiondesk: a session reports its own open question', () => {
   assert.equal(desk.findForSession('s1'), undefined, 'a cancelled question stops being drawn')
 })
 
-test('CASE questiondesk: the wait is one constant, ten minutes', () => {
-  console.log('CASE questiondesk: the wait is one constant, ten minutes')
-  assert.equal(QUESTION_TIMEOUT_MS, 600_000)
-  assert.equal(QUESTION_TIMEOUT_MS, 10 * 60 * 1000)
+test('CASE questiondesk: the wait is one constant, twenty-eight minutes', () => {
+  console.log('CASE questiondesk: the wait is one constant, twenty-eight minutes')
+  assert.equal(QUESTION_TIMEOUT_MS, 1_680_000)
+  assert.equal(QUESTION_TIMEOUT_MS, 28 * 60 * 1000)
   const { desk } = makeDesk()
   const entry = desk.open({ rid: 'q1', sessionId: 's1', questions: QUESTIONS })
   // The panel counts down to this deadline; it never computes its own.
   assert.equal(entry.deadline - entry.openedAt, QUESTION_TIMEOUT_MS)
 })
+

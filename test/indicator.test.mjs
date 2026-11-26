@@ -303,7 +303,7 @@ test('indicator: apply registers one seat in the row-trailing list, and survives
   assert.equal(badge.component, client.__test.FeishuBadge)
   const dock = registered.find((item) => item.options.name === 'conversation.composer.dock')
   assert.equal(dock.options.id, 'dsh-feishu-question')
-  assert.equal(dock.component, client.__test.QuestionDock)
+  assert.equal(dock.component, client.__test.QuestionBar)
   // The polls and the panel styles live in effects, so disposal is the framework's
   // job, not a stray timer or a <style> left in <head>. Start each one, then stop
   // it: a started poll that is never disposed keeps the test process alive.
@@ -326,3 +326,4 @@ test('indicator: apply registers one seat in the row-trailing list, and survives
   assert.equal(warnings.length, 1)
   assert.match(warnings[0], /dsh-feishu/)
 })
+

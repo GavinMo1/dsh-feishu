@@ -195,44 +195,22 @@ window.__ModuleLoader__.load({
       }, 'IM')
     }
 
+
     // ---------------------------------------------------------------- the question
+    //
+    // The desktop does NOT draw the question. cc-feishu's desktop half taught the
+    // lesson: its UI was never drawn by the plugin — it only hooked the ask and sent
+    // it to Feishu; when nobody answered, the host's OWN dialog appeared. We have the
+    // same host, so the whole job here collapses to "be visible" and "give it back":
+    // one bar, one button, and the host draws the real thing.
 
     const zh = {
-      title: 'DSH 在问你',
-      submit: '提交',
-      waiting: '等你回',
-      left: '后按取消处理',
-      closed: '这道题已经处理过了。',
-      feishu: '已在飞书那边回答。',
-      desktop: '已在电脑上回答。',
-      failed: '提交失败，请重试。',
-      free: '都不合适？写你的答案',
-      hint: '也能在飞书那边回答，谁先答谁赢。',
+      bar: '飞书上有个提问等你答',
+      button: '改回桌面作答',
+      busy: '正在交回…',
+      failed: '交回失败，请再点一次。',
     }
     const t = (key) => zh[key] ?? key
-
-    /** mm:ss left, from the host's deadline — never from a local copy of the wait. */
-    function remaining(deadline, now) {
-      const left = Math.max(0, Number(deadline) - Number(now || 0))
-      const minutes = Math.floor(left / 60000)
-      const seconds = Math.floor((left % 60000) / 1000)
-      return `${minutes}:${String(seconds).padStart(2, '0')}`
-    }
-
-    /**
-     * The sentence a surface shows when it lost the race.
-     *
-     * A question that was handed back to the host has NOT been cancelled — the
-     * host draws it again natively — so the panel says nothing at all and simply
-     * unmounts rather than describing a state that does not exist.
-     */
-    function closedNote(by) {
-      if (by === 'handed-back' || by === 'timeout') return ''
-      if (by === 'feishu') return t('feishu')
-      if (by === 'desktop') return t('desktop')
-      return t('closed')
-    }
-
     /**
      * Poll for this session's open question until the returned disposer runs.
      *
@@ -314,130 +292,56 @@ window.__ModuleLoader__.load({
       }
     }
 
+
     /**
-     * Submit one answer.
+     * Ask the host to take the question back.
      *
-     * Three outcomes, and they are NOT the same thing:
-     *  * `{ok:true}` — the host took it; the panel unmounts.
-     *  * `{closed:true}` — the host says this question is already closed (answered on
-     *    the phone, timed out). The panel unmounts and says nothing: whatever happened
-     *    is on the other surface, and a sentence here would be a second account of it.
-     *  * `{note}` — the answer did NOT get through and the question is still open, so
-     *    the panel stays and says why. The status code is in the sentence on purpose:
-     *    404 (route missing) and 403 (refused) used to be reported as "already
-     *    handled", which is exactly the lie this rewrite removes.
+     * The only write this half can do. There is no answer to submit — a desktop
+     * answer comes from the host's own dialog — so the request carries nothing but
+     * the rid and the response is a yes/no.
+     *
+     * `QUESTION_ENDPOINT + '/handback'` must stay equal to the host's
+     * QUESTION_HANDBACK_PATH; a test asserts the two strings match, because a
+     * mismatch between what the browser builds and what the host registers stays
+     * invisible until someone clicks on a real machine.
+     * @returns {{ok: true} | {note: string}}
      */
-    async function submitAnswer(env, rid, answers) {
+    async function requestHandback(env, rid) {
       let response
       try {
-        // The rid travels in the body: the host's routes are exact paths, so there is
-        // no path segment to substitute. `QUESTION_ENDPOINT + '/answer'` must stay
-        // equal to the host's QUESTION_ANSWER_PATH — a test asserts they match.
-        response = await env.fetch(`${QUESTION_ENDPOINT}/answer`, {
+        response = await env.fetch(`${QUESTION_ENDPOINT}/handback`, {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json', accept: 'application/json' },
-          body: JSON.stringify({ rid, answers }),
+          body: JSON.stringify({ rid }),
         })
       } catch {
-        return { note: '连不上宿主，稍后重试；这道题还在等。' }
+        return { note: t('failed') }
       }
-      const data = await response.json().catch(() => ({}))
-      if (response.ok === true && data?.ok === true) return { ok: true }
-      if (response.status === 409) return { closed: true }
-      if (response.status === 401 || response.status === 403) {
-        return { note: `宿主拒绝了这次提交（HTTP ${response.status}），这道题还在等。` }
-      }
-      if (response.status === 404) {
-        return { note: `宿主没有这条路由（HTTP 404），这道题还在等。` }
-      }
-      return { note: `提交失败（HTTP ${response.status}），这道题还在等。` }
-    }
-
-    /** A question with no options: one line of text is the whole answer. */
-    function FreeAnswer({ item, index, busy, onAnswer }) {
-      const [text, setText] = React.useState('')
-      return h('div', { className: 'feishu-question__block' },
-        h('div', { className: 'feishu-question__ask' }, String(item?.question ?? '')),
-        h('input', {
-          type: 'text',
-          className: 'feishu-question__free',
-          placeholder: t('free'),
-          value: text,
-          disabled: busy,
-          onChange: (event) => setText(event.target.value),
-        }),
-        h('button', {
-          type: 'button',
-          className: 'feishu-question__submit',
-          disabled: busy || text.trim() === '',
-          onClick: () => onAnswer([{ id: item?.id, selected: [], custom: text.trim() }]),
-        }, t('submit')),
-      )
-    }
-
-    /** One question: buttons when single-select, checkboxes plus submit when not. */
-    function QuestionBlock({ item, index, busy, onAnswer }) {
-      const options = Array.isArray(item?.options) ? item.options : []
-      const [picked, setPicked] = React.useState([])
-      const label = (option, slot) => `${index + 1}.${slot + 1} ${option?.label ?? ''}`
-      if (options.length === 0) return h(FreeAnswer, { item, index, busy, onAnswer })
-      if (item?.multiSelect === true) {
-        return h('div', { className: 'feishu-question__block' },
-          h('div', { className: 'feishu-question__ask' }, String(item?.question ?? '')),
-          ...options.map((option, slot) => h('label', { key: slot, className: 'feishu-question__option' },
-            h('input', {
-              type: 'checkbox',
-              checked: picked.includes(option?.label),
-              disabled: busy,
-              onChange: (event) => setPicked((current) => (event.target.checked
-                ? [...current, option?.label]
-                : current.filter((value) => value !== option?.label))),
-            }),
-            ' ',
-            label(option, slot))),
-          h('button', {
-            type: 'button',
-            className: 'feishu-question__submit',
-            disabled: busy || picked.length === 0,
-            onClick: () => onAnswer([{ id: item?.id, selected: picked }]),
-          }, t('submit')),
-        )
-      }
-      return h('div', { className: 'feishu-question__block' },
-        h('div', { className: 'feishu-question__ask' }, String(item?.question ?? '')),
-        ...options.map((option, slot) => h('button', {
-          key: slot,
-          type: 'button',
-          className: 'feishu-question__option',
-          disabled: busy,
-          onClick: () => onAnswer([{ id: item?.id, selected: [option?.label] }]),
-        }, label(option, slot))),
-      )
+      // 409 means the host already closed it (answered on the phone, or handed back a
+      // moment ago). From the bar's point of view that is the same as success: the
+      // host owns the question, so the bar goes.
+      if (response.status === 409 || response.ok === true) return { ok: true }
+      return { note: `${t('failed')}（HTTP ${response.status}）` }
     }
 
     /**
-     * The dock panel.
+     * The bar: one line, one button, nothing else.
      *
-     * Two rules, both learned from the live bug where the panel stayed on screen
-     * saying「这道题已经处理过了」:
+     * It shows while the host says a question is open for this session and holds no
+     * opinion beyond that — the only state is what the last poll returned, and a 404
+     * sets it to null. No cached answer, no "closed" flag, no optimistic update: the
+     * three bugs this replaced were all a second copy of state.
      *
-     *  * a closed question renders **nothing at all** — the component returns null,
-     *    it does not swap its state for a sentence. (Switching sessions cleared the
-     *    old text because that unmounted the component: unmounting is the working
-     *    path, so closing a question must use it too.)
-     *  * the panel holds no opinion about whether a question is open. Its only state
-     *    is the question the host last handed it; a 404 from the poll sets it to
-     *    null. There is no `closed` flag, no cached answer, nothing to go stale.
-     *
-     * A submission that FAILED is different: the question really is still open, so
-     * the panel stays and the reason goes in the hint line.
+     * When the question closes for any reason — answered here, answered on the phone,
+     * handed back, timed out — the component returns null. Switching sessions used to
+     * be the only way to clear stale text because that unmounted it; closing now takes
+     * the same path.
      */
-    function QuestionDock({ sessionId }) {
-      const [question, setQuestion] = React.useState(null)
-      const [failure, setFailure] = React.useState('')
+    function QuestionBar({ sessionId }) {
+      const [open, setOpen] = React.useState(null)
       const [busy, setBusy] = React.useState(false)
-      const [, setBeat] = React.useState(0)
+      const [failure, setFailure] = React.useState('')
 
       React.useEffect(() => {
         if (typeof sessionId !== 'string' || sessionId === '') return undefined
@@ -447,75 +351,48 @@ window.__ModuleLoader__.load({
           document: globalThis.document,
           setTimeout: (...args) => globalThis.setTimeout(...args),
           clearTimeout: (handle) => globalThis.clearTimeout(handle),
-        }, (next) => {
-          setQuestion(next)
-          // A new question must never inherit the previous one's error text.
-          if (next !== null) setFailure('')
-        })
+        }, setOpen)
       }, [sessionId])
 
-      // One second is enough for a countdown and cheap enough to forget about.
-      React.useEffect(() => {
-        if (question === null) return undefined
-        const handle = setInterval(() => setBeat((value) => value + 1), 1000)
-        return () => clearInterval(handle)
-      }, [question])
-
-      // Closed (answered here, answered on the phone, timed out, session gone):
-      // render nothing. No residual node, no lingering sentence.
-      if (question === null) return null
+      if (open === null) return null
 
       const env = { fetch: (...args) => globalThis.fetch(...args), document: globalThis.document }
-      const submit = async (answers) => {
+      const handback = async () => {
         if (busy) return
         setBusy(true)
-        const result = await submitAnswer(env, question.rid, answers)
+        const result = await requestHandback(env, open.rid)
         setBusy(false)
-        if (result.ok === true || result.closed === true) {
-          // The host closed it, so the panel goes away. The next poll decides
-          // whether anything else is open; nothing is remembered here.
-          setQuestion(null)
+        if (result.ok === true) {
+          // The host owns it now and its dialog is about to appear: the bar has no
+          // reason to exist, so it goes instead of reporting on what happens next.
+          setOpen(null)
           setFailure('')
           return
         }
         setFailure(result.note)
       }
 
-      const questions = Array.isArray(question.questions) ? question.questions : []
-      return h('div', { className: 'feishu-question' },
-        h('div', { className: 'feishu-question__head' },
-          h('span', { className: 'feishu-question__title' }, t('title')),
-          h('span', { className: 'feishu-question__countdown' },
-            `${t('waiting')} ${remaining(question.deadline, Date.now())} ${t('left')}`),
-        ),
-        ...questions.map((item, index) => h(QuestionBlock, {
-          key: String(item?.id ?? index), item, index, busy, onAnswer: submit,
-        })),
-        h('div', { className: 'feishu-question__hint' }, failure === '' ? t('hint') : failure),
+      return h('div', { className: 'feishu-qbar' },
+        h('span', { className: 'feishu-qbar__text' }, failure === '' ? t('bar') : failure),
+        h('button', {
+          type: 'button',
+          className: 'feishu-qbar__button',
+          disabled: busy,
+          onClick: handback,
+        }, busy ? t('busy') : t('button')),
       )
     }
-
-    /** Panel styles. Colors are theme variables with neutral fallbacks. */
+    /** Bar styles. Theme variables with neutral fallbacks: it must not look like a
+     *  host control, because it is not one. */
     const QUESTION_STYLE = `
-.feishu-question { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;
-  border: 1px solid var(--dsh-border, #d0d3d9); border-radius: 10px; margin: 6px 0; font-size: 13px; }
-.feishu-question--note { color: var(--dsh-text-secondary, #6b7280); }
-.feishu-question__head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
-.feishu-question__title { font-weight: 600; }
-.feishu-question__countdown { color: var(--dsh-text-secondary, #6b7280); font-variant-numeric: tabular-nums; }
-.feishu-question__ask { margin: 6px 0 4px; white-space: pre-wrap; }
-.feishu-question__option { display: block; width: 100%; text-align: left; padding: 6px 8px; margin: 3px 0;
-  border: 1px solid var(--dsh-border, #d0d3d9); border-radius: 8px; background: transparent;
-  color: inherit; font: inherit; cursor: pointer; }
-label.feishu-question__option { display: flex; align-items: center; gap: 6px; }
-.feishu-question__option:disabled { opacity: .5; cursor: default; }
-.feishu-question__submit { align-self: flex-start; padding: 4px 12px; margin-top: 4px; border-radius: 8px;
-  border: 1px solid var(--dsh-border, #d0d3d9); background: transparent; color: inherit; font: inherit; cursor: pointer; }
-.feishu-question__free { width: 100%; padding: 6px 8px; border-radius: 8px;
-  border: 1px solid var(--dsh-border, #d0d3d9); background: transparent; color: inherit; font: inherit; }
-.feishu-question__hint { color: var(--dsh-text-secondary, #6b7280); font-size: 12px; }
+.feishu-qbar { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 10px; margin: 4px 0; border: 1px solid var(--dsh-border, #d0d3d9);
+  border-radius: 8px; font-size: 12px; color: var(--dsh-text-secondary, #6b7280); }
+.feishu-qbar__text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.feishu-qbar__button { flex: none; padding: 3px 10px; border-radius: 6px; font: inherit; cursor: pointer;
+  border: 1px solid var(--dsh-border, #d0d3d9); background: transparent; color: inherit; }
+.feishu-qbar__button:disabled { opacity: .5; cursor: default; }
 `
-
     return {
       inject: ['slots'],
       apply(ctx) {
@@ -552,15 +429,16 @@ label.feishu-question__option { display: flex; align-items: center; gap: 6px; }
           name: 'conversation.composer.dock',
           id: 'dsh-feishu-question',
           order: 40,
-        }, QuestionDock))
+        }, QuestionBar))
       },
       /** Exported only so the shipped file can be tested headlessly. */
       __test: {
         ENDPOINT, POLL_MS, HIDDEN_POLL_MS, MAX_POLL_MS,
         snapshotFromPayload, publish, subscribe, getSnapshot, isBound, startPolling, FeishuBadge,
         QUESTION_ENDPOINT, QUESTION_ACTIVE_MS, QUESTION_IDLE_MS, QUESTION_MAX_BACKOFF_MS,
-        startQuestionPolling, submitAnswer, remaining, closedNote, QuestionDock,
+        startQuestionPolling, requestHandback, QuestionBar,
       },
     }
   },
 })
+

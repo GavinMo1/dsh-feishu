@@ -92,33 +92,20 @@ const INDICATOR_MARKER = { 'x-dsh-feishu-route': 'bound' }
  * `kind: 'exact'` here, so the rid travels in the body instead of the path.
  */
 const QUESTION_PATH = '/feishu-bridge/question'
-const QUESTION_ANSWER_PATH = `${QUESTION_PATH}/answer`
+/** The bar's one action: give the question back to the host's own dialog. */
+const QUESTION_HANDBACK_PATH = `${QUESTION_PATH}/handback`
 const QUESTION_MARKER = { 'x-dsh-feishu-route': 'question' }
 
-/** Handed to the question race when the desk's own timer closed the entry. */
-const QUESTION_TIMED_OUT = Object.freeze({ questionTimedOut: true })
-
 /**
- * Shape one answer for the host: `{ id, selected[], custom? }`.
+ * The question was handed back, so the host owns it now.
  *
- * The wire format is `selected` (see `lib/commands.js`), while the card buttons
- * carry `sel` inside their callback value — the difference lives in the relay, not
- * here. A panel that sends something unusable is dropped rather than forwarded.
- * @param {unknown[]} answers
+ * One sentinel for both triggers — the user pressed 「改回桌面作答」, or the wait ran
+ * out. Handing back is an ACTION with two ways to reach it, not two different
+ * outcomes: the caller of `onUserQuestion` must return `next()` either way, and the
+ * group is told the same sentence either way.
  */
-function normalizeAnswers(answers) {
-  const out = []
-  for (const item of Array.isArray(answers) ? answers : []) {
-    if (item === null || typeof item !== 'object') continue
-    const id = typeof item.id === 'string' ? item.id : undefined
-    if (id === undefined || id === '') continue
-    const selected = Array.isArray(item.selected) ? item.selected.filter((value) => typeof value === 'string') : []
-    const answer = { id, selected }
-    if (typeof item.custom === 'string' && item.custom !== '') answer.custom = item.custom
-    out.push(answer)
-  }
-  return out
-}
+const QUESTION_HANDED_BACK = Object.freeze({ questionHandedBack: true })
+
 
 /**
  * The first characters of every message this bridge delivers.
@@ -128,6 +115,27 @@ function normalizeAnswers(answers) {
  * tracking reads the same prefix back — one string, two uses.
  */
 const FEISHU_PROVENANCE_PREFIX = '[飞书群消息 '
+
+/**
+ * Read a small JSON body from a `WebRoute` handler.
+ *
+ * A `handler` route owns the raw `IncomingMessage` — there is no `request.json()`
+ * like a `resource` route gets — so the stream is drained here with a ceiling: the
+ * panel sends one answer, and nothing legitimate is anywhere near 64 KB.
+ * @param {import('node:http').IncomingMessage} req
+ * @param {number} [limit]
+ */
+export async function readJsonBody(req, limit = 64 * 1024) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of req) {
+    size += chunk.length
+    if (size > limit) throw new Error('body-too-large')
+    chunks.push(chunk)
+  }
+  if (chunks.length === 0) return undefined
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+}
 
 /** The five `resolveAgent` failure codes, each with a sentence a human can act on. */
 const AGENT_ERROR_TEXT = {
@@ -426,72 +434,97 @@ class Bridge {
   }
 
   /**
-   * The question panel's Fetch handler: one resource behind two exact routes.
+   * The bar's READ route.
    *
-   *   GET  /feishu-bridge/question?sessionId=…  → the open question, or 404
-   *   POST /feishu-bridge/question/answer       → { rid, answers } → 200 | 409
+   * The desktop draws ONE line: "a question is waiting on Feishu". It does not draw
+   * the question, so this route returns nothing but the rid and the question count —
+   * everything else the bar would display is a second copy of state the desk owns.
    *
-   * A 404 is the panel's authoritative "nothing to draw": the question was answered
-   * on the phone, timed out, or the session ended. Every answer carries the marker
-   * header, refusals included, so an operator can tell this route's 403 from the SPA
-   * fallback's.
+   * `resource` is right here because it is a read: `WebResourceRoute.resource`
+   * answers HTTP GET and HEAD only, which is exactly the shape of a read.
    */
   questionResource() {
     const refuse = (status) => new Response(null, {
       status,
       headers: { 'cache-control': 'no-store', ...QUESTION_MARKER },
     })
-    const json = (status, payload) => new Response(JSON.stringify(payload), {
-      status,
-      headers: { ...INDICATOR_HEADERS, ...QUESTION_MARKER },
-    })
     return async (request) => {
       const rejection = this.connectionRejection(request)
-      // Fails closed: no verdict, no answer. This route hands out question text and
-      // accepts answers, so an unauthenticated caller gets nothing at all.
+      // Fails closed: no verdict, no answer. This route says whether a question is
+      // waiting, which is still something an unauthenticated page must not read.
       if (rejection !== undefined) return refuse(rejection)
+      if (request.method !== 'GET' && request.method !== 'HEAD') return refuse(405)
       const url = new URL(request.url, 'http://dsh.invalid')
-      if (url.pathname === QUESTION_ANSWER_PATH) {
-        if (request.method !== 'POST') return refuse(405)
-        let body
-        try {
-          body = await request.json()
-        } catch {
-          return refuse(400)
-        }
-        const rid = typeof body?.rid === 'string' ? body.rid : ''
-        if (rid === '') return refuse(400)
-        const result = this.settleQuestionFromPanel(rid, normalizeAnswers(body?.answers))
-        if (result.ok === true) return json(200, { ok: true })
-        return json(409, { ok: false, code: result.code, by: result.by })
-      }
-      if (request.method !== 'GET') return refuse(405)
       const sessionId = url.searchParams.get('sessionId') ?? ''
       const open = sessionId === '' ? undefined : this.desk.findForSession(sessionId)
       if (open === undefined) return refuse(404)
-      return json(200, open)
+      return new Response(JSON.stringify({
+        rid: open.rid,
+        count: Array.isArray(open.questions) ? open.questions.length : 0,
+        deadline: open.deadline,
+      }), { status: 200, headers: { ...INDICATOR_HEADERS, ...QUESTION_MARKER } })
     }
   }
 
-  /** Register both question routes; a headless carrier simply has none. */
+  /**
+   * The bar's one action: give the question back to the host.
+   *
+   * A `WebRoute` with its own `handler` — POST cannot reach a `resource` route, and
+   * that mismatch is what made the previous panel look dead. Every outcome is logged
+   * with the rid and the status, because "wrong path", "not authorised" and "already
+   * closed" are otherwise indistinguishable from the outside.
+   */
+  questionHandbackHandler() {
+    const finish = (res, status, payload) => {
+      log('question-panel-handback', { rid: payload?.rid ?? '', status })
+      if (payload === undefined) {
+        res.writeHead(status, { 'cache-control': 'no-store', ...QUESTION_MARKER })
+        res.end()
+        return
+      }
+      res.writeHead(status, { ...INDICATOR_HEADERS, ...QUESTION_MARKER })
+      res.end(JSON.stringify(payload))
+    }
+    return async (req, res) => {
+      const rejection = this.connectionRejection({ headers: req?.headers ?? {} })
+      if (rejection !== undefined) return finish(res, rejection, undefined)
+      if (req?.method !== 'POST') return finish(res, 405, undefined)
+      let body
+      try {
+        body = await readJsonBody(req)
+      } catch {
+        return finish(res, 400, { ok: false, code: 'bad-body' })
+      }
+      const rid = typeof body?.rid === 'string' ? body.rid : ''
+      if (rid === '') return finish(res, 400, { ok: false, code: 'bad-body' })
+      const result = this.handbackQuestion(rid, 'panel')
+      if (result.ok === true) return finish(res, 200, { ok: true, rid })
+      return finish(res, 409, { ok: false, rid, code: result.code })
+    }
+  }
+
+  /** Register the bar's two routes; a headless carrier simply has none. */
   registerQuestionRoute() {
     const webServer = this.ctx.get?.('webServer')
     if (webServer === undefined || typeof webServer.register !== 'function') {
       log('question-route-skipped', { reason: 'no-web-server' })
       return undefined
     }
-    const resource = this.questionResource()
     const disposers = []
-    for (const routePath of [QUESTION_PATH, QUESTION_ANSWER_PATH]) {
+    const register = (route) => {
       try {
-        disposers.push(webServer.register({ kind: 'exact', path: routePath, resource }))
-        log('question-route-registered', { path: routePath })
+        disposers.push(webServer.register(route))
+        // `shape` belongs in the log: a resource route that was meant to take writes
+        // looks identical to a working one until someone POSTs to it.
+        log('question-route-registered', { path: route.path, shape: route.handler === undefined ? 'resource' : 'handler' })
       } catch (error) {
         // A duplicate (kind, path) means another copy of this plugin owns it; the
-        // question still reaches the phone, it just has no desktop panel.
-        log('question-route-failed', { path: routePath, detail: String(error && error.message) })
+        // question still reaches the phone, it just has no desktop bar.
+        log('question-route-failed', { path: route.path, detail: String(error && error.message) })
       }
     }
+    register({ kind: 'exact', path: QUESTION_PATH, resource: this.questionResource() })
+    register({ kind: 'exact', path: QUESTION_HANDBACK_PATH, handler: this.questionHandbackHandler() })
     return () => {
       for (const dispose of disposers) {
         try { dispose() } catch { /* the carrier is going away anyway */ }
@@ -727,25 +760,9 @@ class Bridge {
       this.channel.onDown(() => resolve(PEER_DOWN))
     })
     // From here on the question has TWO surfaces: the card the relay draws, and the
-    // dock panel that asks the desk over the host route. Neither one decides for
-    // itself whether the question is still open — the desk is the only judge.
-    this.desk.open({
-      rid,
-      sessionId,
-      questions,
-      onTimeout: () => {
-        // Close the surfaces first, settle the host second. The other order leaves
-        // a card on screen for a question that has already moved on.
-        if (!this.pending.has(rid)) return
-        this.pending.delete(rid)
-        // "handed-back", not "timeout": the host re-draws the question on the
-        // desktop, so the card must not claim the question is over. A sentence
-        // that describes a state which does not exist is worse than a long one.
-        this.channel?.notify('question/closed', { rid, reason: 'handed-back' })
-        this.writePending()
-        settle(QUESTION_TIMED_OUT)
-      },
-    })
+    // desktop bar that reads the desk over the host route. Neither decides for itself
+    // whether the question is still open — the desk is the only judge.
+    this.desk.open({ rid, sessionId, questions, onTimeout: () => this.handbackQuestion(rid, 'timeout') })
     request.signal?.addEventListener('abort', () => {
       if (!this.pending.has(rid)) return
       this.desk.cancel(rid, CLOSED_BY.aborted)
@@ -765,23 +782,28 @@ class Bridge {
     log('question-claimed', { rid, sessionId, count: questions.length })
 
     const outcome = await Promise.race([answered, down])
-    // Whatever ended it, no desk entry may outlive its question: an entry that
-    // stays open is a panel nobody can close. Already-closed entries are a no-op.
+    // Whatever ended it, no desk entry may outlive its question: an entry that stays
+    // open is a bar nobody can close. Already-closed entries are a no-op.
     this.desk.cancel(rid, CLOSED_BY.aborted)
     this.pending.delete(rid)
     this.writePending()
-    if (outcome === QUESTION_TIMED_OUT) {
-      // The host has no "cancelled" answer for a question: an answer is a list of
-      // selections, and cancellation is expressed by aborting the caller's signal,
-      // which this side does not own. So both surfaces close and the question goes
-      // back to the owner rather than fabricating a choice nobody made.
-      log('question-handed-back', { rid, reason: 'timeout' })
-      return next()
+    if (outcome !== null && typeof outcome === 'object' && outcome.questionHandedBack === true) {
+      // The host's own dialog owns the question now. Its answer — or its own
+      // cancellation — comes back through `next()`, which is also how the group
+      // learns that someone answered on the desktop.
+      try {
+        const native = await next()
+        this.channel?.notify('question/closed', { rid, reason: 'desktop' })
+        return native
+      } catch (error) {
+        log('question-native-failed', { rid, detail: String(error && error.message) })
+        throw error
+      }
     }
     if (outcome === PEER_DOWN) {
       // No timeout path exists in `legacy` mode, and inventing an answer would
       // push the model down a branch the user never chose. Hand the question back.
-      log('question-handed-back', { rid })
+      log('question-handed-back', { rid, reason: 'peer-down' })
       return next()
     }
     return outcome
@@ -1273,24 +1295,31 @@ class Bridge {
   }
 
   /**
-   * The desktop panel answered.
+   * Hand the question back to the host, so its own dialog owns it.
    *
-   * The card is told before the host settles, so the phone never shows a question
-   * that the desktop already answered. Losing the race (the phone got there first,
-   * or the wait ran out) is reported rather than swallowed: the panel shows which
-   * surface won and then unmounts.
-   * @returns {{ok: true} | {ok: false, code: string, by: string}}
+   * ONE action, two triggers: the user pressed 「改回桌面作答」 on the bar, or the wait
+   * ran out. Both are the same thing — we stop holding the question — so both settle
+   * the waterfall with `QUESTION_HANDED_BACK`, patch the card with the same sentence,
+   * and let the host draw its native dialog.
+   *
+   * The card is NOT voided: it keeps saying the question can still be answered, on
+   * the desktop. Saying "已失效" here would describe a state that does not exist, and
+   * the question is very much alive.
+   * @param {string} rid
+   * @param {'panel'|'timeout'} reason which trigger, for the log only.
+   * @returns {{ok: true} | {ok: false, code: string}}
    */
-  settleQuestionFromPanel(rid, answers) {
-    const verdict = this.desk.resolve(rid, answers, CLOSED_BY.desktop)
-    if (verdict.ok !== true) return { ok: false, code: 'closed', by: verdict.by }
+  handbackQuestion(rid, reason) {
     const entry = this.pending.get(rid)
-    if (entry === undefined) return { ok: false, code: 'closed', by: 'unknown' }
+    if (entry === undefined) return { ok: false, code: 'closed' }
+    // Closed first, settled second: the other order lets a stale card outlive the
+    // question it belongs to.
+    this.desk.cancel(rid, CLOSED_BY.handedBack)
     this.pending.delete(rid)
-    this.channel?.notify('question/closed', { rid, reason: 'desktop' })
-    entry.resolve({ answers })
-    log('question-answered', { rid, by: CLOSED_BY.desktop })
+    this.channel?.notify('question/closed', { rid, reason: 'handed-back' })
     this.writePending()
+    entry.resolve(QUESTION_HANDED_BACK)
+    log('question-handed-back', { rid, reason })
     return { ok: true }
   }
 
@@ -1538,4 +1567,4 @@ export function apply(ctx) {
 }
 
 /** Internals exposed for tests only: no production path imports this. */
-export const __test = { Bridge, codeOf, lockName, AGENT_ERROR_TEXT, bridgeVersion, bridgeIdentity, greetingText, migrateState, INDICATOR_PATH, QUESTION_PATH, QUESTION_ANSWER_PATH, QUESTION_TIMEOUT_MS, normalizeAnswers }
+export const __test = { Bridge, codeOf, lockName, AGENT_ERROR_TEXT, bridgeVersion, bridgeIdentity, greetingText, migrateState, INDICATOR_PATH, QUESTION_PATH, QUESTION_HANDBACK_PATH, QUESTION_TIMEOUT_MS }

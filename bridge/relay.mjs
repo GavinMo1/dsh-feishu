@@ -947,23 +947,28 @@ class Relay {
    * Close a question card, saying how it ended.
    *
    * Four endings, four sentences, because the user's next move differs: answered
-   * here (nothing to do), answered in the desktop panel (the card is stale — this
-   * is the line that stops a phone user believing the question is still open),
-   * waited too long (handed BACK, not cancelled — the host re-draws it on the
-   * desktop, so saying "cancelled" would describe a state that does not exist),
-   * or the question went away.
+   * here (nothing to do), answered on the desktop (this is the line that stops a
+   * phone user believing the question is still open), handed BACK (the host's own
+   * dialog owns it now — the card stays and still says it can be answered there,
+   * because it can), or the question went away.
+   *
+   * `handed-back` deliberately does NOT delete the entry: the question is still
+   * alive on the desktop, and when the host's dialog eventually answers, the group
+   * gets the `desktop` sentence on the same card.
    */
   async closeQuestion({ rid, reason }) {
     const pending = this.questions.get(rid)
     if (pending === undefined) return
-    this.questions.delete(rid)
+    if (reason !== 'handed-back') this.questions.delete(rid)
+    else pending.handedBack = true
     const body = {
       answered: '已按你的回答继续。',
       desktop: '已在电脑上回答。',
-      'handed-back': '等太久，已交回电脑（那边还能回答）。',
+      'handed-back': '已改回桌面作答 · 这题在电脑上还能答。',
     }[reason] ?? '这个问题已失效（桥或 DSH 重启过），需要时请让会话重新提问。'
+    const title = reason === 'handed-back' ? '已改回桌面' : '问题已关闭'
     try {
-      await this.feishu.patchCard(pending.messageId, noticeCard({ title: '问题已关闭', body, state: 'idle' }))
+      await this.feishu.patchCard(pending.messageId, noticeCard({ title, body, state: 'idle' }))
       this.count('patchCard')
       log('question-closed', { rid, reason })
     } catch (error) {
