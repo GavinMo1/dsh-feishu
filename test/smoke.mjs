@@ -9,6 +9,9 @@ import { fileURLToPath } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const root = process.env.FEISHU_BRIDGE_STATE ?? path.join(process.env.TEMP ?? '/tmp', 'feishu-smoke')
+// The fixture dir is ours to create: on a machine that never ran this before the
+// directory does not exist yet, and the config.json write below would ENOENT.
+fs.mkdirSync(root, { recursive: true })
 const relayEntry = path.join(HERE, '..', 'bridge', 'relay.mjs')
 
 const logLines = []
