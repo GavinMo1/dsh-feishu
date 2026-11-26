@@ -19,8 +19,8 @@ const FAST = args.get('fast') === 'true'
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, FAST ? Math.min(ms, 4) : ms))
 
 const sessions = [
-  { sessionId: 'sess-tongchou', title: '统筹', cwd: 'D:\\文档\\deepseek-harness\\default-workspace', live: true },
-  { sessionId: 'sess-other', title: '另一个会话', cwd: 'D:\\project\\cc-feishu-channels', live: true },
+  { sessionId: 'sess-tongchou', title: '统筹', cwd: 'D:\\work\\default-workspace', live: true },
+  { sessionId: 'sess-other', title: '另一个会话', cwd: 'D:\\work\\relay-channels', live: true },
 ]
 const bindings = []
 const delivered = []
