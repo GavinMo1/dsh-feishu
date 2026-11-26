@@ -184,3 +184,12 @@ node test/smoke.mjs        (FEISHU_BRIDGE_STATE=<temp>)
 - 理由：用户的扩展名在这里**不是安全边界**（`fileguard.js` 按路径判定），把 `notes.txt` 改成 `notes.bin` 不会更安全、只会让别的工具不认；改名不是拒绝。
 - `extension-mismatch` 保留并加宽（同时记 `contentType` 与 `headerAgrees`），只作记录、不影响落盘名。
 - 测试：`notes.txt`（无 magic、`text/plain`）→ 仍 `.txt`；`photo.png` 实际是 JPEG → `.jpg` 且 `mismatched`；无名文件 → `.bin`；relay 侧五种组合各一条。
+
+## 0.2.0 —— 改名 `dsh-feishu-bridge` → `dsh-feishu`（2026-11-26）
+
+- **包名**：`package.json` `name` 改为 `dsh-feishu`，版本 `0.2.0`（改名算破坏性变更，不走 0.1.x）。`exports` / `files` / `dsh.bundle` 未动。
+- **patch**：`cordis.patch.yml` 的 `name` 改成 `dsh-feishu`，**`id` 仍是 `feishu-bridge`**（改 id 会在 profile 里留一条孤儿条目）。
+- **状态目录**迁移：`%LOCALAPPDATA%\cc-feishu-dsh` → `%LOCALAPPDATA%\dsh-feishu`。`lib/paths.js` 新增 `migrateState()`，在 `apply()` 最前面调用：新目录不存在且旧目录存在 → **整目录 rename**（不复制，所以不会半途停在一半，ACL 跟着对象走），记 `state-migrated {from,to}`；两个目录都在 → 不动、记 `state-migration-skipped`；`FEISHU_BRIDGE_STATE` 覆盖时完全不迁移。
+- **实例锁名前缀 `cc-feishu-dsh-<digest>` 故意没改**：升级窗口里若新旧两个进程用不同锁名，会各连一条长连接、把飞书事件拆成两份。锁名属于内部标识，不该跟着包名走。
+- 本机实测：真实旧目录已迁移（`migrated: true`），`groups.json` 里「统筹」那条绑定（`oc_5cf4e20a…` / `live`）在，`seen.json` 仍是 11 条，`icacls` 复核 `config.json` 只剩 `517NA\ruike:(R,W)`。
+- 测试：`a legacy directory is moved once, contents and all`、`two directories are left alone rather than merged`、`an explicit FEISHU_BRIDGE_STATE never migrates anything`。

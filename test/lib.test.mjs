@@ -15,6 +15,7 @@ import { SeenStore, validateSeen, DEFAULT_RETENTION_MS } from '../lib/seen.js'
 import { GroupsStore, validateGroups, STATE_VERSION, UNKNOWN_VERSION, LIVE, CLOSED } from '../lib/groups.js'
 import { byteLength, splitForText, truncateBytes, progressCard, serialize, CARD_BYTE_LIMIT, RESULT_CHUNK_BYTES } from '../lib/cards.js'
 import { parseInbound, parseAnswerText, applyClick, fromClicks } from '../lib/commands.js'
+import { migrateState, STATE_DIR_NAME } from '../lib/paths.js'
 
 function scratch(name) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `feishu-bridge-${name}-`))
@@ -281,4 +282,46 @@ test('groups: an unknown version blocks writes instead of being overwritten', ()
   const store = new GroupsStore(file)
   assert.equal(store.load(), UNKNOWN_VERSION)
   assert.equal(store.unusable, true)
+})
+test('state: a legacy directory is moved once, contents and all', () => {
+  assert.equal(STATE_DIR_NAME, 'dsh-feishu')
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-migrate-'))
+  const env = { LOCALAPPDATA: base }
+  const legacy = path.join(base, 'cc-feishu-dsh')
+  fs.mkdirSync(legacy, { recursive: true })
+  fs.writeFileSync(path.join(legacy, 'groups.json'), '{"version":1,"groups":{}}', 'utf8')
+  fs.writeFileSync(path.join(legacy, 'config.json'), '{"app_id":"cli_x"}', 'utf8')
+
+  const result = migrateState(env)
+  assert.equal(result.migrated, true)
+  assert.equal(result.from, legacy)
+  assert.equal(result.to, path.join(base, 'dsh-feishu'))
+  assert.equal(fs.existsSync(legacy), false, 'the old directory is gone, not copied')
+  assert.equal(fs.readFileSync(path.join(base, 'dsh-feishu', 'groups.json'), 'utf8'), '{"version":1,"groups":{}}')
+  assert.equal(fs.readFileSync(path.join(base, 'dsh-feishu', 'config.json'), 'utf8'), '{"app_id":"cli_x"}')
+  // Second start: nothing left to migrate.
+  assert.deepEqual(migrateState(env), { migrated: false, skipped: 'no-legacy-directory' })
+})
+
+test('state: two directories are left alone rather than merged', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-migrate-both-'))
+  const env = { LOCALAPPDATA: base }
+  fs.mkdirSync(path.join(base, 'cc-feishu-dsh'), { recursive: true })
+  fs.mkdirSync(path.join(base, 'dsh-feishu'), { recursive: true })
+  fs.writeFileSync(path.join(base, 'cc-feishu-dsh', 'groups.json'), '{"version":1,"groups":{"a":1}}', 'utf8')
+  fs.writeFileSync(path.join(base, 'dsh-feishu', 'groups.json'), '{"version":1,"groups":{"b":2}}', 'utf8')
+
+  const result = migrateState(env)
+  assert.equal(result.migrated, false)
+  assert.equal(result.skipped, 'both-exist')
+  assert.equal(fs.existsSync(path.join(base, 'cc-feishu-dsh', 'groups.json')), true, 'nothing was moved')
+  assert.match(fs.readFileSync(path.join(base, 'dsh-feishu', 'groups.json'), 'utf8'), /"b":2/, 'and nothing was overwritten')
+})
+
+test('state: an explicit FEISHU_BRIDGE_STATE never migrates anything', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-migrate-env-'))
+  fs.mkdirSync(path.join(base, 'cc-feishu-dsh'), { recursive: true })
+  const result = migrateState({ LOCALAPPDATA: base, FEISHU_BRIDGE_STATE: path.join(base, 'elsewhere') })
+  assert.deepEqual(result, { migrated: false, skipped: 'env-override' })
+  assert.equal(fs.existsSync(path.join(base, 'cc-feishu-dsh')), true)
 })

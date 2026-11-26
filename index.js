@@ -24,7 +24,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { Channel, PEER_DOWN } from './lib/channel.js'
-import { files } from './lib/paths.js'
+import { files, migrateState } from './lib/paths.js'
 import { GroupsStore, LIVE, CLOSED, DEAD } from './lib/groups.js'
 import { CardModel } from './lib/cardmodel.js'
 import { ABSENT, CORRUPT, RECOVERED, readState, writeState } from './lib/jsonstore.js'
@@ -751,11 +751,20 @@ function codeOf(error) {
 // ---------------------------------------------------------------- entry point
 
 export function apply(ctx) {
+  // Before anything reads the state directory: the plugin was renamed in 0.2.0,
+  // and the old directory has to travel with it.
+  const migration = migrateState()
   const state = files()
   try {
     fs.mkdirSync(state.root, { recursive: true })
   } catch { /* the spawn will fail loudly instead */ }
   logFile = state.log
+  if (migration.migrated === true) {
+    log('state-migrated', { from: migration.from, to: migration.to })
+  } else if (migration.skipped === 'both-exist' || migration.skipped === 'rename-failed') {
+    // Merging two live trees is worse than leaving them alone: say so and stop.
+    log('state-migration-skipped', { reason: migration.skipped, from: migration.from, to: migration.to, detail: migration.detail })
+  }
 
   const configPath = process.env.FEISHU_BRIDGE_CONFIG ?? state.config
   const config = readConfig(configPath)
@@ -786,4 +795,4 @@ export function apply(ctx) {
 }
 
 /** Internals exposed for tests only: no production path imports this. */
-export const __test = { Bridge, codeOf, lockName, AGENT_ERROR_TEXT, bridgeVersion, greetingText }
+export const __test = { Bridge, codeOf, lockName, AGENT_ERROR_TEXT, bridgeVersion, greetingText, migrateState }
