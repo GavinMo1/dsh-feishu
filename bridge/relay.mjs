@@ -66,6 +66,58 @@ function short(value) {
 const CHOICE_LIST_LIMIT = 20
 
 /**
+ * `label（8位id）`, with the id appended only when the label does not already
+ * carry it — so the eight characters appear EXACTLY once in the line. This is
+ * the single place that decides it: `/bind`, `/rebind`, `/list` and `/status` all
+ * come through here.
+ *
+ * The "already contains it" branch is not decoration. A binding stored by an
+ * older build has the id inside its group name (the old fallback title was
+ * `工作区名 · id`, and the group was named after that title), and a user may name
+ * a session after an id fragment; printing `（id）` again is the duplicate the
+ * user complained about.
+ * @param {unknown} label the row's own name for the session.
+ * @param {{shortId?: unknown, sessionId?: unknown}|string} session the row, or its id.
+ * @returns {string} always something readable.
+ */
+function labelWithId(label, session) {
+  const text = typeof label === 'string' && label.trim() !== '' ? label.trim() : '未命名'
+  const id = short(session)
+  if (id === '' || text.includes(id)) return text
+  return `${text}（${id}）`
+}
+
+/**
+ * The label a row shows: its title, or the workspace directory's name when the
+ * host had no title for it.
+ *
+ * The host stopped putting the id inside the fallback title (0.4.7): it used to
+ * send `default-workspace · 81f1d14b` while this side appended `（81f1d14b）`, so
+ * every cold row read `- default-workspace · 81f1d14b（81f1d14b）`. The id belongs
+ * to the renderer, once.
+ * @param {{title?: unknown, cwd?: unknown}} session one row.
+ * @returns {string} always something readable.
+ */
+function rowLabel(session) {
+  const title = typeof session?.title === 'string' ? session.title.trim() : ''
+  if (title !== '') return title
+  const cwd = typeof session?.cwd === 'string' ? session.cwd.trim() : ''
+  if (cwd === '') return '未命名'
+  // Trailing separators would make `basename` return '' — drop them first.
+  return path.basename(cwd.replace(/[\\/]+$/, '')) || cwd
+}
+
+/**
+ * One `/bind`-style row: `- 标题（8位id）`.
+ * @param {{title?: unknown, cwd?: unknown, shortId?: unknown, sessionId?: unknown}} session one row.
+ * @param {string} [suffix] trailing text for the row (`/list` adds its mark).
+ * @returns {string} the bullet line.
+ */
+function choiceLine(session, suffix = '') {
+  return `- ${labelWithId(rowLabel(session), session)}${suffix}`
+}
+
+/**
  * Render a session list, truncated so the message stays readable.
  * @param {Array<{title?: string}>} sessions rows to render.
  * @param {string} [empty] what to say when there are none.
@@ -74,7 +126,7 @@ const CHOICE_LIST_LIMIT = 20
 function renderChoices(sessions, empty = '这台机器上还没有会话。') {
   if (!Array.isArray(sessions) || sessions.length === 0) return empty
   const shown = sessions.slice(0, CHOICE_LIST_LIMIT)
-  const lines = shown.map((session) => `- ${session.title}（${short(session)}）`)
+  const lines = shown.map((session) => choiceLine(session))
   if (sessions.length > shown.length) {
     lines.push(`…还有 ${sessions.length - shown.length} 个没列出来。先发点关键词（标题或 id 片段）缩小范围，再用 /bind。`)
   }
@@ -1342,7 +1394,7 @@ class Relay {
     const lines = sessions.map((session) => {
       const hit = bound.get(session.sessionId)
       const mark = hit === undefined ? '—' : (hit.state === 'closed' ? '群(已结束)' : '群')
-      return `- ${session.title}（${short(session)}）· ${mark}`
+      return choiceLine(session, ` · ${mark}`)
     })
     await this.sendNotice({ chatId: event.chatId, text: lines.length > 0 ? `会话：\n${lines.join('\n')}\n\n把某个会话绑到群：\`/bind <标题或 id 前 8 位>\`` : '没有可见的会话。' })
   }
@@ -1489,7 +1541,7 @@ class Relay {
     // only trace was one `dispatch-failed` line.
     const lines = [
       `飞书连接：${linkLine(this.feishu)}`,
-      `本群会话：${routed.unmapped === true ? '未绑定' : `${routed.sessionName}（${short(routed.sessionId)}）`}`,
+      `本群会话：${routed.unmapped === true ? '未绑定' : labelWithId(routed.sessionName, routed.sessionId)}`,
       `进度卡：${card?.messageId ?? '无'}`,
       `本进程接口调用：${this.usage.calls} / 预警 ${this.config.quotaWarn}`,
       `去重表：${this.seen.size} 条 · 已丢弃过期事件 ${this.staleDropped} 条`,
@@ -1660,7 +1712,7 @@ async function main() {
 
 // Exported for tests only: importing this module must not start a bridge, so
 // main() runs only when this file is the process entry point.
-export { Relay, renderChoices, short }
+export { Relay, renderChoices, short, choiceLine, rowLabel, labelWithId }
 
 const isEntryPoint = process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 if (isEntryPoint) void main()

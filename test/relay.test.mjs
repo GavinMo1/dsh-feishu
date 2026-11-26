@@ -13,7 +13,7 @@ import { Readable } from 'node:stream'
 // Keep every byte these tests write out of the live bridge state directory.
 process.env.FEISHU_BRIDGE_STATE = mkdtemp('feishu-relay-state-')
 
-import { Relay, renderChoices, short } from '../bridge/relay.mjs'
+import { Relay, renderChoices, short, choiceLine, rowLabel, labelWithId } from '../bridge/relay.mjs'
 import { createFeishu } from '../bridge/feishu.mjs'
 import { ACK } from '../lib/receipt.js'
 import { files } from '../lib/paths.js'
@@ -175,12 +175,112 @@ test('renderChoices: an empty list keeps the "nothing here" sentence', () => {
   assert.deepEqual(renderChoices([{ sessionId: 'sess-abcdef12', title: 'A' }]).split('\n'), ['- A（sess-abc）'])
 })
 
+// --- 0.4.7: each row prints its id exactly once -----------------------------
+//
+// The host stopped putting the id inside a fallback title; this side got the job
+// of printing it. "Exactly once" is measured with a regex, not by eye: a line
+// that mentions the id twice is the bug the user reported
+// (`- default-workspace · 81f1d14b（81f1d14b）`), and a line with none is a row
+// he cannot type back into `/bind`.
+
+/**
+ * How many times one row's eight-character id occurs in one rendered line.
+ * @param {string} line one rendered row.
+ * @param {{shortId?: unknown, sessionId?: unknown}} session the row it came from.
+ * @returns {number} occurrence count.
+ */
+function idCount(line, session) {
+  const id = short(session)
+  assert.notEqual(id, '', 'a fixture whose id is empty measures nothing')
+  return (String(line).match(new RegExp(id, 'g')) ?? []).length
+}
+
+test('choiceLine: every kind of row prints its eight-character id exactly once', () => {
+  const rows = [
+    // A cold session with a real title (the common case after 0.4.7).
+    { sessionId: 'session-2fd7a3f8-1111', shortId: '2fd7a3f8', title: '统筹' },
+    // A cold session with nothing but its workspace name.
+    { sessionId: 'session-81f1d14b-2222', shortId: '81f1d14b', title: 'default-workspace', cwd: 'D:\\work\\default-workspace' },
+    // No title at all: the renderer takes the workspace name off `cwd`.
+    { sessionId: 'session-fbdb43c8-3333', shortId: 'fbdb43c8', title: '', cwd: 'D:\\work\\dsh-plugins\\' },
+    // Neither title nor cwd.
+    { sessionId: 'session-4444dddd-4444', shortId: '4444dddd' },
+    // A binding stored by an older build: the id is already inside the name,
+    // because the old fallback title carried it and the group was named after it.
+    { sessionId: 'session-6e7ce218-5555', shortId: '6e7ce218', title: 'DSH · alpha · 6e7ce218' },
+    // A user who named the session after an id fragment.
+    { sessionId: 'session-7777aaaa-6666', shortId: '7777aaaa', title: '收尾 7777aaaa' },
+    // No `shortId` in the row (an older host): the id comes off `sessionId`.
+    { sessionId: 'session-8888bbbb-7777', title: '另一台机器' },
+  ]
+  for (const session of rows) {
+    const line = choiceLine(session)
+    assert.equal(idCount(line, session), 1, `${line} must carry its id once`)
+    assert.match(line, /^- /)
+    assert.doesNotMatch(line, /undefined|null/, `${line} must not leak a missing field`)
+  }
+  // Two of those rows have no newline in them and none of them collapses to the
+  // same text: a list a user cannot tell apart is the bug this whole path exists
+  // for.
+  assert.equal(new Set(rows.map((session) => choiceLine(session))).size, rows.length)
+})
+
+test('choiceLine: the fallback line is the workspace name and one id, no more', () => {
+  const session = { sessionId: 'session-81f1d14b-2222', shortId: '81f1d14b', title: 'default-workspace', cwd: 'D:\\work\\default-workspace' }
+  // The exact text from before 0.4.7 is what must NOT appear any more.
+  assert.equal(choiceLine(session), '- default-workspace（81f1d14b）')
+  assert.doesNotMatch(choiceLine(session), /default-workspace · 81f1d14b/)
+  // `/list` passes its mark as a suffix and inherits the same guarantee.
+  const listed = choiceLine(session, ' · 群')
+  assert.equal(listed, '- default-workspace（81f1d14b） · 群')
+  assert.equal(idCount(listed, session), 1)
+})
+
+test('renderChoices: a cold list renders one id per row end to end', () => {
+  const sessions = [
+    { sessionId: 'session-2fd7a3f8-1111', shortId: '2fd7a3f8', title: '统筹' },
+    { sessionId: 'session-81f1d14b-2222', shortId: '81f1d14b', title: 'default-workspace', cwd: 'D:\\work\\default-workspace' },
+    { sessionId: 'session-fbdb43c8-3333', shortId: 'fbdb43c8', title: '', cwd: 'D:\\work\\dsh-plugins' },
+  ]
+  const lines = renderChoices(sessions).split('\n')
+  assert.deepEqual(lines, ['- 统筹（2fd7a3f8）', '- default-workspace（81f1d14b）', '- dsh-plugins（fbdb43c8）'])
+  lines.forEach((line, index) => assert.equal(idCount(line, sessions[index]), 1, line))
+})
+
+test('rowLabel: a title wins, an empty one leaves the workspace name, nothing leaves 未命名', () => {
+  assert.equal(rowLabel({ title: '统筹', cwd: 'D:\\work\\alpha' }), '统筹')
+  assert.equal(rowLabel({ title: '', cwd: 'D:\\work\\alpha' }), 'alpha')
+  assert.equal(rowLabel({ title: null, cwd: '/home/dev/repo/' }), 'repo')
+  assert.equal(rowLabel({ title: '   ', cwd: '' }), '未命名')
+  assert.equal(rowLabel({}), '未命名')
+})
+
+test('labelWithId: the id is appended once, or not at all when the name has it', () => {
+  assert.equal(labelWithId('S', 'session-6e7ce218-9f0a'), 'S（6e7ce218）')
+  assert.equal(labelWithId('S（6e7ce218）', 'session-6e7ce218-9f0a'), 'S（6e7ce218）')
+  // A binding made before 0.4.7 was named after the old fallback title.
+  assert.equal(labelWithId('DSH · alpha · 6e7ce218', 'session-6e7ce218-9f0a'), 'DSH · alpha · 6e7ce218')
+  assert.equal(labelWithId('', 'session-6e7ce218-9f0a'), '未命名（6e7ce218）')
+})
+
 test('commands: /status shows the readable fragment of the bound session', async () => {
   const { relay, feishu } = makeRelay({
     answers: { resolveChat: { sessionId: 'session-6e7ce218-9f0a', sessionName: 'S' } },
   })
   await relay.commandStatus({ chatId: 'oc_1' })
   assert.match(feishu.texts[0].text, /本群会话：S（6e7ce218）/)
+})
+
+test('commands: /status does not print an id its binding already carries', async () => {
+  // A group bound before 0.4.7 was created as `DSH · alpha · 6e7ce218` — the old
+  // fallback title went into the group name. Appending `（6e7ce218）` again gives
+  // the duplicate the user reported, on the one line that names the binding.
+  const session = { sessionId: 'session-6e7ce218-9f0a', sessionName: 'DSH · alpha · 6e7ce218' }
+  const { relay, feishu } = makeRelay({ answers: { resolveChat: session } })
+  await relay.commandStatus({ chatId: 'oc_1' })
+  const line = feishu.texts[0].text.split('\n').find((row) => row.startsWith('本群会话：'))
+  assert.equal(idCount(line, session), 1, line)
+  assert.equal(line, '本群会话：DSH · alpha · 6e7ce218')
 })
 
 test('commands: /diag replies with the host ping result', async () => {

@@ -210,6 +210,20 @@ function shortSessionId(raw) {
   return body.slice(0, 8)
 }
 
+/**
+ * What a row shows when neither the title service nor the title projection gave
+ * it one: the workspace directory's own name.
+ *
+ * The id is deliberately NOT appended here. The render side (`bridge/relay.mjs`
+ * `choiceLine`) appends it exactly once; a fallback that carried it as well is
+ * what printed every cold row as `default-workspace · 81f1d14b（81f1d14b）`.
+ * @param {unknown} cwd the row's working directory, when the host supplied one.
+ * @returns {string} a label that always has something readable in it.
+ */
+function workspaceLabel(cwd) {
+  return typeof cwd === 'string' && cwd !== '' ? path.basename(cwd) : '未命名'
+}
+
 // ------------------------------------------------------------------- config
 
 function readConfig(configPath) {
@@ -1179,18 +1193,36 @@ class Bridge {
     const sessions = items
       .filter((item) => hidden.has(String(item.sessionId)) === false && isSubagent(item) === false)
       .map((item) => {
-        let title
+        // Title chain, most authoritative first:
+        //   1. a LIVE session: ask the title service (`sessionTitle.get(live)`).
+        //   2. ANY session, live or cold: the `title` projection the host already
+        //      ships on every list row. `dsh-api-session-controller/src/list.ts`
+        //      `projectionsFor()` reads `snapshot(session, summaryKeys())` for an
+        //      attached session and `cachedSnapshot(header, keys) ??
+        //      cachedPredecessorTitle(header)` for a cold one; `hintsOf()` wraps
+        //      either as `{ kind, asOfSeq, values }`, so the value sits at
+        //      `item.projections.values.title`. The key is declared in
+        //      `dsh-session-title/src/types.ts` as `title: string | null` — in its
+        //      own words "the shape the client list rows consume", and its
+        //      registration declares no `summary: false`, so `summaryKeys()`
+        //      carries it. This is exactly how the desktop sidebar titles a cold
+        //      session; reading only `sessionTitle` (which needs a live Session
+        //      object) is what left every cold row on the fallback.
+        //   3. the workspace name — and nothing else (see `workspaceLabel`).
         const live = this.ctx.sessions.get?.(item.sessionId)
-        if (live !== undefined) title = this.ctx.get('sessionTitle')?.get?.(live)?.title
+        let title = live === undefined ? undefined : this.ctx.get('sessionTitle')?.get?.(live)?.title
+        if (typeof title !== 'string' || title.trim() === '') {
+          // The host types this as `string | null`, and a cold session whose
+          // cache row is missing arrives as `null` — `typeof` covers both.
+          const projected = item.projections?.values?.title
+          if (typeof projected === 'string' && projected.trim() !== '') title = projected
+        }
         // `shortId`, not `sessionId.slice(0, 8)`: every id starts with "session-",
         // so slicing from the front yields "session-" for all of them and the
         // chat list becomes indistinguishable. Slicing after the prefix gives the
         // eight characters a human can actually read off the sidebar.
         const shortId = shortSessionId(item.sessionId)
-        if (typeof title !== 'string' || title === '') {
-          const base = typeof item.cwd === 'string' && item.cwd !== '' ? path.basename(item.cwd) : '未命名'
-          title = `${base} · ${shortId}`
-        }
+        if (typeof title !== 'string' || title.trim() === '') title = workspaceLabel(item.cwd)
         return { sessionId: item.sessionId, shortId, title, cwd: item.cwd, running: item.running === true }
       })
     return { sessions }

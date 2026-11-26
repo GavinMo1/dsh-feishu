@@ -207,7 +207,11 @@ test('listSessions: a live session contributes its title, a cold one a usable fa
   const bridge = makeBridge(ctx)
   const { sessions } = await bridge.listSessions()
   assert.equal(sessions[0].title, '统筹')
-  assert.match(sessions[1].title, /^beta · sess-col/)
+  // 0.4.7: a cold row with no title of its own shows the workspace name and
+  // NOT the id — the render side appends the id (`bridge/relay.mjs`
+  // `choiceLine`), and carrying it here printed every row's id twice.
+  assert.equal(sessions[1].title, 'beta')
+  assert.doesNotMatch(sessions[1].title, /sess-col/, 'the fallback carries no id of its own')
   assert.equal(sessions[0].running, true)
 })
 
@@ -321,7 +325,104 @@ test('listSessions: shortId skips the "session-" prefix every id shares', async 
   // `slice(0, 8)` on the raw id gives the literal "session-" for every session,
   // which is what made the chat list a column of identical rows.
   assert.equal(sessions[0].shortId, '6e7ce218')
-  assert.equal(sessions[0].title, 'alpha · 6e7ce218')
+  assert.equal(sessions[0].title, 'alpha')
+})
+
+// ---- 0.4.7: the title chain ------------------------------------------------
+//
+// The host already ships the title on every list row. `dsh-api-session-controller`
+// `src/list.ts` `projectionsFor()` reads `snapshot(session, summaryKeys())` for an
+// attached session and `cachedSnapshot(header, keys)` for a cold one, and
+// `hintsOf()` wraps either as `{ kind, asOfSeq, values }` — so the value is at
+// `item.projections.values.title`. `dsh-session-title/src/types.ts` declares that
+// key as `title: string | null`, "the shape the client list rows consume", and
+// its registration declares no `summary: false`, so `summaryKeys()` carries it.
+// Reading only `sessionTitle` (which needs a live Session object) is why every
+// cold row fell back to `工作区名 · id`.
+
+/** One cold row carrying a projection, the way the host sends it. */
+function coldRow(overrides = {}) {
+  return {
+    sessionId: 'session-fbdb43c8-1111-4c33-8a11-0d2b1e5f7c90',
+    cwd: 'D:\\work\\dsh-plugins',
+    running: false,
+    projections: { kind: 'cached', asOfSeq: 42, values: { title: '修复 /bind 标题' } },
+    ...overrides,
+  }
+}
+
+test('listSessions: a cold session takes the title the host projects onto its row', async () => {
+  const ctx = fakeCtx({ sessions: [coldRow()] })
+  const bridge = makeBridge(ctx)
+  const { sessions } = await bridge.listSessions()
+  assert.equal(sessions[0].title, '修复 /bind 标题')
+  // The old sentence: `dsh-plugins · fbdb43c8`. Neither half belongs here.
+  assert.doesNotMatch(sessions[0].title, /dsh-plugins/, 'no cwd basename when a real title exists')
+  assert.doesNotMatch(sessions[0].title, /fbdb43c8/, 'and no id either — the renderer appends it once')
+})
+
+test('listSessions: a projection of `null` falls back to the workspace name only', async () => {
+  // `title: string | null` is the host's own type; before the first `session/title`
+  // event it IS null, so a check that only catches `undefined` leaves the literal
+  // "null" — or the old `cwd · id` — on screen.
+  const ctx = fakeCtx({ sessions: [coldRow({ projections: { kind: 'cached', asOfSeq: 0, values: { title: null } } })] })
+  const bridge = makeBridge(ctx)
+  const { sessions } = await bridge.listSessions()
+  assert.equal(sessions[0].title, 'dsh-plugins')
+})
+
+test('listSessions: a cold row with no projection at all falls back to the workspace name', async () => {
+  const ctx = fakeCtx({ sessions: [coldRow({ projections: undefined })] })
+  const bridge = makeBridge(ctx)
+  const { sessions } = await bridge.listSessions()
+  assert.equal(sessions[0].title, 'dsh-plugins')
+  assert.equal(sessions[0].shortId, 'fbdb43c8')
+})
+
+test('listSessions: an empty projected title, or a projection without the key, is not a title', async () => {
+  for (const projections of [
+    { kind: 'cached', asOfSeq: 1, values: { title: '' } },
+    { kind: 'cached', asOfSeq: 1, values: { title: '   ' } },
+    { kind: 'cached', asOfSeq: 1, values: {} },
+    { kind: 'cached', asOfSeq: 1 },
+  ]) {
+    const ctx = fakeCtx({ sessions: [coldRow({ projections })] })
+    const bridge = makeBridge(ctx)
+    const { sessions } = await bridge.listSessions()
+    assert.equal(sessions[0].title, 'dsh-plugins', `fell through for ${JSON.stringify(projections)}`)
+  }
+})
+
+test('listSessions: a live session keeps the title service as its first source', async () => {
+  // The projection can lag a rename by a commit, so the live service wins even
+  // when the row's projection says something else.
+  const ctx = fakeCtx({
+    sessions: [coldRow({ sessionId: 'session-2222bbbb-aaaa', running: true })],
+  })
+  ctx.addAgent('session-2222bbbb-aaaa', { title: '统筹' })
+  const bridge = makeBridge(ctx)
+  const { sessions } = await bridge.listSessions()
+  assert.equal(sessions[0].title, '统筹', 'the live title beats the projected one')
+})
+
+test('listSessions: a live session with no title yet still takes the projected one', async () => {
+  const ctx = fakeCtx({
+    sessions: [coldRow({ sessionId: 'session-3333cccc-aaaa', running: true })],
+  })
+  // `addAgent` defaults a session's title to its own id; a brand-new session
+  // genuinely has none, and then the projection is the only source there is.
+  ctx.addAgent('session-3333cccc-aaaa', { title: undefined }).session.__title = undefined
+  const bridge = makeBridge(ctx)
+  const { sessions } = await bridge.listSessions()
+  assert.equal(sessions[0].title, '修复 /bind 标题')
+})
+
+test('listSessions: a row with neither title nor cwd is named, never left blank', async () => {
+  const ctx = fakeCtx({ sessions: [{ sessionId: 'session-4444dddd-aaaa', projections: undefined }] })
+  const bridge = makeBridge(ctx)
+  const { sessions } = await bridge.listSessions()
+  assert.equal(sessions[0].title, '未命名')
+  assert.doesNotMatch(sessions[0].title, /4444dddd/)
 })
 
 test('createSession: a failed create is reported, not thrown into the channel', async () => {
