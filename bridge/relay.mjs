@@ -538,12 +538,19 @@ class Relay {
     const buffer = await resourceBuffer(result, { log, messageId: event.messageId, type: resource.type })
     const dir = files().inbox
     fs.mkdirSync(dir, { recursive: true })
-    // The extension comes from the BYTES, never from the name the message carried:
-    // phones hand over WebP while the message says .png, and a downstream tool that
-    // trusts the extension then refuses the file.
+    // Recognised bytes overrule the name the message carried (a phone's WebP
+    // arrives as image.png); unrecognised bytes keep that name. `content-type` is
+    // recorded and never names the file — see attachmentName().
     const named = attachmentName({ name: resource.name, contentType: result?.contentType, bytes: buffer })
-    if (named.mismatched) {
-      log('extension-mismatch', { messageId: event.messageId, declared: named.declared, actual: named.extension, source: named.source })
+    if (named.mismatched || named.headerAgrees === false) {
+      log('extension-mismatch', {
+        messageId: event.messageId,
+        declared: named.declared,
+        actual: named.extension,
+        source: named.source,
+        contentType: named.contentType,
+        headerAgrees: named.headerAgrees,
+      })
     }
     const target = path.join(dir, `${event.messageId}_${named.fileName}`)
     fs.writeFileSync(target, buffer)

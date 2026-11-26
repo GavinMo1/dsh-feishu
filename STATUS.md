@@ -177,3 +177,10 @@ node test/smoke.mjs        (FEISHU_BRIDGE_STATE=<temp>)
 
 - **扩展名**：真机发现下载成功但文件名写死 `.png`，而飞书给的是 WebP（`RIFF....WEBP`），下游按扩展名判断格式的工具直接拒收。`attachmentName()` 现在按 **magic bytes → `content-type` → `.bin`** 定扩展名（magic 优先：宁可信字节，不信声明），消息自带的扩展名只作参照，不一致时记 `extension-mismatch`。入站**文件**与图片同一条路径，一处修好两处受益。测试：四种字节各一条 + 「magic 与 content-type 冲突」+ 「不一致要记日志」+ 纯函数用例若干。
 - **启动问候**：`groups` 表里已有行的群，问候改成 `桥已重启 · feishu-bridge <版本> · 接的是会话「…」。接着发指令就行，/help 看命令。`，版本从 `package.json` 读（不写死）；新绑定仍是原来的语义。每群每次启动一条（`greeted` 门闩没动），`dead` 的群不发，发送失败走既有的 `sendNotice` → `noteSendFailure` 路径。测试：已绑定群 → 含「已重启」+ 版本；未绑定 → 不含；`dead` → 不发。
+
+### 0.1.11 —— 扩展名规则收敛（0.1.9 那条的修正）
+
+- 规则改成：**magic 认得出 → 按内容纠正；认不出 → 保留发送方原名；原名没有扩展名 → `.bin`**。`content-type` 退出命名、只留日志（它把 WebP 标成 `image/png` 那次已经证明不可靠）。
+- 理由：用户的扩展名在这里**不是安全边界**（`fileguard.js` 按路径判定），把 `notes.txt` 改成 `notes.bin` 不会更安全、只会让别的工具不认；改名不是拒绝。
+- `extension-mismatch` 保留并加宽（同时记 `contentType` 与 `headerAgrees`），只作记录、不影响落盘名。
+- 测试：`notes.txt`（无 magic、`text/plain`）→ 仍 `.txt`；`photo.png` 实际是 JPEG → `.jpg` 且 `mismatched`；无名文件 → `.bin`；relay 侧五种组合各一条。

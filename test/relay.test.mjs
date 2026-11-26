@@ -451,17 +451,18 @@ test('attachments: PNG / JPEG / WebP / unknown bytes each land with the right ex
   const mockDir = path.join(files().root, 'mock')
   const client = createFeishu({ mode: 'mock', mockDir })
   const { relay } = makeRelay({ feishu: client })
+  // [bytes, the name the message carried, the extension expected on disk]
   const cases = [
-    [PNG, '.png'],
-    [JPEG, '.jpg'],
-    [WEBP, '.webp'],
-    [UNKNOWN, '.bin'],
+    [PNG, 'image.png', '.png'],
+    [JPEG, 'photo.png', '.jpg'],
+    [WEBP, 'image.png', '.webp'],
+    [UNKNOWN, 'notes.txt', '.txt'],
+    [UNKNOWN, 'blob', '.bin'],
   ]
-  for (const [bytes, extension] of cases) {
-    // The message always calls it image.png — the bytes decide.
+  for (const [bytes, name, extension] of cases) {
     client.__setResource({ bytes, contentType: undefined })
-    const saved = await relay.downloadAttachment(event({ messageId: `om_${extension.slice(1)}` }), { fileKey: 'k', type: 'image', name: 'image.png' })
-    assert.ok(saved.path.endsWith(extension), `${extension}: got ${saved.path}`)
+    const saved = await relay.downloadAttachment(event({ messageId: `om_${extension.slice(1)}_${name}` }), { fileKey: 'k', type: 'image', name })
+    assert.ok(saved.path.endsWith(extension), `${name} -> ${extension}: got ${saved.path}`)
     assert.deepEqual(fs.readFileSync(saved.path), bytes, 'and the bytes are untouched')
   }
 })

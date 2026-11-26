@@ -139,31 +139,42 @@ export function extensionForContentType(contentType) {
 /**
  * The name an attachment should be written under.
  *
- * Priority: magic bytes, then `content-type`, then whatever the message called
- * it, then `.bin`. A declared extension that disagrees with the bytes is
- * reported so the mismatch is visible in the log rather than in a downstream
- * tool that refuses the file.
+ * Only the magic bytes may overrule the sender's own extension:
+ *  - bytes recognised -> that is the extension (`photo.png` that is really a JPEG
+ *    becomes `photo.jpg`, and the disagreement is reported);
+ *  - bytes unrecognised -> keep the name the message carried (`notes.txt` stays
+ *    `notes.txt`);
+ *  - no extension at all -> `.bin`.
+ *
+ * `content-type` never names the file. Feishu labelled a WebP as `image/png` on
+ * the day this was written; it is recorded for the log and nothing else.
+ *
+ * Renaming is not a safety measure here: `lib/fileguard.js` decides what may be
+ * sent by PATH (workspace subtree, `~/.ssh` refused), not by extension. Turning a
+ * readable `notes.txt` into `notes.bin` protects nothing and makes the file
+ * harder for every other tool to open.
  *
  * @param {{name?: string, contentType?: string, bytes?: Buffer}} input
- * @returns {{fileName: string, extension: string, source: string, declared: string, mismatched: boolean}}
+ * @returns {{fileName: string, extension: string, source: string, declared: string,
+ *   mismatched: boolean, contentType: string|null, headerAgrees: boolean|null}}
  */
 export function attachmentName({ name, contentType, bytes } = {}) {
   const raw = String(name ?? 'file')
   const declared = path.extname(raw).toLowerCase()
   const byMagic = sniffExtension(bytes)
-  const byHeader = extensionForContentType(contentType)
-  // Magic bytes first (a body that says image/png but starts with RIFF….WEBP is a
-  // WebP), then the content-type, then `.bin`. The name the message carried is
-  // never trusted for the extension — it is only reported when it disagreed.
-  const source = byMagic !== undefined ? 'magic' : byHeader !== undefined ? 'content-type' : 'fallback'
-  const extension = byMagic ?? byHeader ?? '.bin'
+  const extension = byMagic ?? (declared !== '' ? declared : '.bin')
+  const source = byMagic !== undefined ? 'magic' : declared !== '' ? 'declared' : 'fallback'
   const stem = path.basename(raw, path.extname(raw)).replace(/[^\w.-]/g, '_') || 'file'
+  const byHeader = extensionForContentType(contentType)
   return {
     fileName: `${stem}${extension}`,
     extension,
     source,
     declared: declared === '' ? '(none)' : declared,
     mismatched: declared !== '' && declared !== extension,
+    contentType: contentType ?? null,
+    // Recorded, never acted on: null when the header names nothing we know.
+    headerAgrees: byHeader === undefined ? null : byHeader === extension,
   }
 }
 

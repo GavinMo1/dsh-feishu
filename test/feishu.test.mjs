@@ -315,15 +315,29 @@ test('attachmentName: a declared extension that agrees is left alone', () => {
   assert.equal(named.mismatched, false)
 })
 
-test('attachmentName: without magic, the content-type decides; without either, .bin', () => {
-  assert.equal(attachmentName({ name: 'a.png', contentType: 'image/webp', bytes: UNKNOWN_BYTES }).fileName, 'a.webp')
-  // Nothing identifies the bytes and nothing declares a type: `.bin`, never the
-  // name's own extension (that is the one thing a sender can get wrong on purpose).
-  const fallback = attachmentName({ name: 'a.dat', bytes: UNKNOWN_BYTES })
-  assert.equal(fallback.fileName, 'a.bin')
-  assert.equal(fallback.extension, '.bin')
-  assert.equal(fallback.source, 'fallback')
-  assert.equal(fallback.mismatched, true)
+test('attachmentName: unrecognised bytes keep the sender’s name; only a nameless file gets .bin', () => {
+  // content-type no longer names anything — it is recorded, never obeyed.
+  const notes = attachmentName({ name: 'notes.txt', contentType: 'text/plain', bytes: UNKNOWN_BYTES })
+  assert.equal(notes.fileName, 'notes.txt', 'a text file must not become notes.bin')
+  assert.equal(notes.source, 'declared')
+  assert.equal(notes.mismatched, false)
+  assert.equal(notes.contentType, 'text/plain')
+
+  const lying = attachmentName({ name: 'notes.txt', contentType: 'image/webp', bytes: UNKNOWN_BYTES })
+  assert.equal(lying.fileName, 'notes.txt', 'a header that disagrees changes nothing but the log')
+  assert.equal(lying.headerAgrees, false)
+
+  const nameless = attachmentName({ name: 'blob', bytes: UNKNOWN_BYTES })
+  assert.equal(nameless.fileName, 'blob.bin')
+  assert.equal(nameless.extension, '.bin')
+  assert.equal(nameless.source, 'fallback')
+})
+
+test('attachmentName: a .png that is really a JPEG becomes .jpg', () => {
+  const named = attachmentName({ name: 'photo.png', contentType: 'image/png', bytes: JPEG_BYTES })
+  assert.equal(named.fileName, 'photo.jpg')
+  assert.equal(named.mismatched, true, 'and the disagreement is reported')
+  assert.equal(named.headerAgrees, false, 'the header lied as well')
 })
 
 test('attachmentName: unsafe characters in the stem are replaced', () => {
