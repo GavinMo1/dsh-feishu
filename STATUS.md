@@ -216,3 +216,10 @@ node test/smoke.mjs        (FEISHU_BRIDGE_STATE=<temp>)
 - **`AGENTS.md`（本目录）**：给「替你装/改/排障的 Agent」的合同 —— 装配边界、8 条不变量、五步验证清单、误诊手册（每条都真机撞过）。
 - **`NOTES-COMPETITORS.md`**：六个同类插件的调研结论，只留「为什么这么设计」与「还有哪些坑没人踩过」；已经落地到代码里的条目（审批回传、名称/版本读 manifest、重启问候、附件扩展名、粗体降级…）**不写进去**，代码里有就是有。
 - **目录改名 `plugins/feishu-bridge` → `plugins/dsh-feishu` 未落地**：`git mv` 之后 `plugin_manager set_plugin` 返回 `application:"restart-required"`、`restartReason:"package-moved"` —— 在线重载不吃「包目录被移动」这件事。按既定纪律**立刻回滚目录名与 profile link**，桥随后 reload 恢复（`ready` + `announced`）。改名要等一次 DSH 重启窗口再做。
+
+## 0.3.0 —— 投递账本 + `/compact`（2026-11-26）
+
+- **投递账本**（`lib/deliverylog.js` + `index.js` + `relay.mjs`）：宿主 `deliver` 成交记 `delivered`、明确失败记 `failed`、IPC 超时由 relay 补记 `uncertain`；落 `delivery.json`（原子写、有界 500、同 id 覆盖）。`/delivery` 列最近 10 条，`/delivery retry <id> [--force]` 只重放文字、绝不重跑工具，`uncertain` 必须 `--force`。表情回执仍按 0.1.4 的口径（`delivered`→`CheckMark`、`failed`→`CrossMark`、`uncertain`→撤掉留白）。
+- **`probeDeliver` 已删除**（连同两条测试）：账本接管了「确认」这件事，那个只会答「是」的方法没有存在理由。
+- **`/compact`**：`index.js` 新增 `runHostCommand()` → `ctx.commands.execute(agent, '/compact', [], signal)`（`resolveAgent` 拿绑定会话的 agent，和 deliver/steer 同一条路）。relay 把结果翻成人话：`Compacted 37 history items (~12000 tokens).` →「压完了，收掉 37 条历史（约 12k tokens）」；`undefined` →「这台 DSH 没有 /compact」；六个 `ManualCompactionError` 码各自一句；**`busy` 是常态不是错误**（「正忙，等它停下来再压」），不重试不排队。已加进 `COMMANDS` 白名单与 `/help`。
+- **Linux 前置**：实例锁在非 Windows 走 unix socket（带 stale 探测），`lib/paths.js` 在非 Windows 用 `XDG_STATE_HOME` / `~/.local/state`。CI workflow 还没建（统筹裁定后补）。

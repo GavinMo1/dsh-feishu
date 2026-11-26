@@ -566,3 +566,54 @@ test('approval: no chat to ask in settles as cancelled instead of hanging', asyn
   const answer = channel.requests.find((r) => r.method === 'answerApproval')
   assert.deepEqual(answer.params, { rid: 'a7', outcome: 'cancelled' })
 })
+
+// --- 0.3.0: /compact goes through the host command registry ---------------------
+
+test('compact: runs the host command, never an injected prompt', async () => {
+  const { relay, feishu, channel } = makeRelay({
+    answers: {
+      resolveChat: { sessionId: 's1', sessionName: 'S' },
+      runCommand: { ok: true, text: 'Compacted 37 history items (~12000 tokens).' },
+    },
+  })
+  await relay.commandCompact('', event())
+  const call = channel.requests.find((request) => request.method === 'runCommand')
+  assert.deepEqual(call.params, { sessionId: 's1', line: '/compact' })
+  // The whole point: a command must not become a user message.
+  assert.equal(channel.requests.some((request) => request.method === 'deliver'), false)
+  assert.match(feishu.texts.at(-1).text, /压完了，收掉 37 条历史（约 12k tokens）/)
+})
+
+test('compact: a deployment without the command says so in one sentence', async () => {
+  const { relay, feishu } = makeRelay({
+    answers: { resolveChat: { sessionId: 's1' }, runCommand: { ok: false, error: 'unknown-command' } },
+  })
+  await relay.commandCompact('', event())
+  assert.match(feishu.texts.at(-1).text, /这台 DSH 没有 \/compact/)
+})
+
+test('compact: a busy session is the normal case, not an error to retry', async () => {
+  const { relay, feishu } = makeRelay({
+    answers: {
+      resolveChat: { sessionId: 's1' },
+      runCommand: { ok: false, error: 'command-failed', text: 'Compaction is unavailable because this process has an active compaction, or the agent is not idle.' },
+    },
+  })
+  await relay.commandCompact('', event())
+  assert.match(feishu.texts.at(-1).text, /正忙/)
+})
+
+test('compact: the six host failure codes each get human wording', async () => {
+  const { compactOutcomeText } = await import('../bridge/relay.mjs')
+  const cases = [
+    ['cancelled', 'Compaction cancelled.', /取消/],
+    ['changed', 'The history selected for compaction changed before it could be replaced.', /再试一次/],
+    ['summary', 'Compaction could not produce a useful summary.', /摘要/],
+    ['commit', 'Compaction did not finish cleanly; some session history may have changed.', /没干净收尾/],
+    ['persistence', 'Compaction finished, but the session could not be saved.', /没存下来/],
+  ]
+  for (const [, text, expected] of cases) {
+    assert.match(compactOutcomeText({ ok: false, error: 'command-failed', text }), expected)
+  }
+  assert.match(compactOutcomeText({ ok: true, text: 'No compactable history yet.' }), /还太短/)
+})

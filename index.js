@@ -27,7 +27,8 @@ import { Channel, PEER_DOWN } from './lib/channel.js'
 import { files, migrateState } from './lib/paths.js'
 import { GroupsStore, LIVE, CLOSED, DEAD } from './lib/groups.js'
 import { CardModel } from './lib/cardmodel.js'
-import { ABSENT, CORRUPT, RECOVERED, readState, writeState } from './lib/jsonstore.js'
+import { appendEntry, describeEntry, makeEntry, retryVerdict, toList, DELIVERED, FAILED, UNCERTAIN } from './lib/deliverylog.js'
+import { ABSENT, CORRUPT, OK, RECOVERED, readState, writeState } from './lib/jsonstore.js'
 import { buildAllowedRoots, buildDeniedRoots, checkSendable, denialMessage } from './lib/fileguard.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -73,16 +74,34 @@ function readConfig(configPath) {
 /**
  * Take an exclusive OS-level lock for this bridge.
  *
- * A named pipe rather than a pid file: the kernel releases it when the process
- * dies, so there is no stale-lock decision to get wrong and no pid-reuse window.
- * A pipe is not a network port — nothing is reachable from outside this machine.
+ * Windows: a named pipe. Elsewhere: a unix socket, which is the same trick — the
+ * kernel owns it, so a dead process cannot leave a live-looking lock behind. Neither
+ * is a network port; nothing is reachable from outside this machine.
+ *
+ * A unix socket FILE does outlive a hard kill, so on EADDRINUSE we probe it: nothing
+ * answering means it is stale and ours to remove, someone answering means busy.
  */
-function acquireInstanceLock(name) {
+function acquireInstanceLock(name, root) {
   return new Promise((resolve) => {
-    const server = net.createServer((socket) => socket.end())
-    server.once('error', (error) => resolve({ ok: false, detail: String(error && error.code) }))
-    server.once('listening', () => resolve({ ok: true, server }))
-    server.listen(`\\\\.\\pipe\\${name}`)
+    const listen = (server) => {
+      server.once('error', (error) => {
+        if (error.code !== 'EADDRINUSE' || process.platform === 'win32') {
+          resolve({ ok: false, detail: String(error && error.code) })
+          return
+        }
+        const probe = net.connect(socketPath)
+        probe.once('connect', () => { probe.destroy(); resolve({ ok: false, detail: 'EADDRINUSE' }) })
+        probe.once('error', () => {
+          try { fs.unlinkSync(socketPath) } catch { /* whoever wins, one of us listens */ }
+          listen(net.createServer((socket) => socket.end()))
+        })
+      })
+      server.once('listening', () => resolve({ ok: true, server }))
+      if (process.platform === 'win32') server.listen(`\\\\.\\pipe\\${name}`)
+      else server.listen(socketPath)
+    }
+    const socketPath = path.join(root, `${name}.sock`)
+    listen(net.createServer((socket) => socket.end()))
   })
 }
 
@@ -103,6 +122,8 @@ class Bridge {
     this.cards = new Map()
     // `${sessionId}:${callId}` -> a one-line preview of that call's arguments.
     this.callPreviews = new Map()
+    // Delivery ledger: see lib/deliverylog.js for why "uncertain" exists.
+    this.deliveries = []
     this.pending = new Map()
     this.seq = 0
     this.child = undefined
@@ -114,12 +135,20 @@ class Bridge {
 
   async start() {
     this.groups.load()
+    // The ledger survives a restart: an `uncertain` row from before is exactly what
+    // a human needs to see afterwards.
+    const ledger = readState(this.state.delivery, (value) => (value !== null && typeof value === 'object' ? null : 'not an object'))
+    if (ledger.kind === CORRUPT) log('delivery-corrupt', { detail: ledger.detail })
+    this.deliveries = ledger.kind === OK || ledger.kind === RECOVERED
+      ? (Array.isArray(ledger.value?.entries) ? ledger.value.entries : [])
+      : []
+    if (this.deliveries.length > 0) log('delivery-loaded', { entries: this.deliveries.length })
     if (this.groups.unusable) {
       log('groups-unusable', { kind: this.groups.loadedAs, detail: this.groups.loadDetail })
       this.refuseGroupRouting = true
     }
 
-    const lock = await acquireInstanceLock(lockName(this.state.root))
+    const lock = await acquireInstanceLock(lockName(this.state.root), this.state.root)
     if (!lock.ok) {
       log('instance-busy', { detail: lock.detail })
       // Do not spawn: a second long connection would split Feishu's event
@@ -517,7 +546,18 @@ class Bridge {
       },
       createSession: ({ title }) => this.createSession(title),
       deliver: (params) => this.deliver(params),
-      probeDeliver: ({ sessionId, text }) => this.probeDeliver(sessionId, text),
+      // The ledger replaces the old `probeDeliver`: "we could not tell" is now a
+      // recorded state, not a method that guesses.
+      recordDelivery: ({ messageId, sessionId, chatId, status, reason, text }) => {
+        this.recordDelivery({ messageId, sessionId, chatId, status, reason, text })
+        return { ok: true }
+      },
+      deliveryLog: ({ limit }) => this.deliveryLog(limit),
+      // /compact and friends: a command is NOT a prompt. Sending "/compact" through
+      // agent.followup() would inject it as text the model reads; the host's command
+      // registry is the only thing that actually runs it.
+      runCommand: ({ sessionId, line }) => this.runHostCommand(sessionId, line),
+      retryDelivery: ({ messageId, force }) => this.retryDelivery(messageId, { force: force === true }),
       cancel: ({ sessionId }) => this.cancelTurn(sessionId),
       steer: ({ sessionId, text }) => this.steer(sessionId, text),
       answerQuestion: ({ rid, answers }) => this.answerQuestion(rid, answers),
@@ -578,14 +618,60 @@ class Bridge {
     }
   }
 
-  async deliver({ sessionId, text, senderOpenId, chatId }) {
+  /** Append one row to the delivery ledger and persist it. Bounded, newest first. */
+  recordDelivery(input) {
+    const entry = makeEntry(input)
+    if (entry.messageId === '') return
+    this.deliveries = appendEntry(this.deliveries, entry)
+    try {
+      writeState(this.state.delivery, { version: 1, entries: this.deliveries })
+    } catch (error) {
+      log('delivery-persist-failed', { detail: String(error && error.message) })
+    }
+    log('delivery-recorded', { messageId: entry.messageId, status: entry.status, reason: entry.reason })
+  }
+
+  /** The operator-facing view of the ledger. */
+  deliveryLog(limit) {
+    return { entries: toList(this.deliveries, Number.isFinite(limit) ? limit : 10).map((row) => ({ ...row, line: describeEntry(row) })) }
+  }
+
+  /**
+   * Replay ONE message's text into its session.
+   *
+   * Only the text: the first attempt's tool calls are not re-run, and an
+   * `uncertain` row needs `force` because replaying something that already
+   * arrived runs the instruction twice.
+   */
+  async retryDelivery(messageId, { force = false } = {}) {
+    const entry = this.deliveries.find((row) => row.messageId === messageId)
+    const verdict = retryVerdict(entry, { force })
+    if (verdict.ok !== true) return { ok: false, error: verdict.reason }
+    const result = await this.deliver({
+      sessionId: entry.sessionId,
+      text: entry.text,
+      chatId: entry.chatId,
+      messageId: entry.messageId,
+      senderOpenId: 'replay',
+    }).catch((error) => ({ ok: false, error: String(error && error.message) }))
+    if (result.ok === true) {
+      const row = this.deliveries.find((item) => item.messageId === messageId)
+      if (row !== undefined) row.attempts = (row.attempts ?? 1) + 1
+      this.recordDelivery({ ...row, status: DELIVERED, text: entry.text })
+    }
+    return result
+  }
+
+  async deliver({ sessionId, text, senderOpenId, chatId, messageId }) {
     const result = await this.ctx.sessionController.resolveAgent(sessionId)
     if (result.error !== undefined) {
       const code = codeOf(result.error)
+      this.recordDelivery({ messageId, sessionId, chatId, status: FAILED, reason: code, text })
       return { ok: false, error: code, message: AGENT_ERROR_TEXT[code] ?? '会话打不开。' }
     }
     const agent = result.agent
     if (agent === undefined || agent.session?.id !== sessionId) {
+      this.recordDelivery({ messageId, sessionId, chatId, status: FAILED, reason: 'route-mismatch', text })
       return { ok: false, error: 'route-mismatch' }
     }
     const { createUserMessage } = await this.llm()
@@ -604,37 +690,20 @@ class Bridge {
     }
     log('deliver-flushed', { sessionId, flushed })
     const row = this.groups.entryForSession(sessionId)
+    this.recordDelivery({ messageId, sessionId, chatId, status: DELIVERED, text, sessionName: row?.name ?? sessionId })
     return { ok: true, sessionName: row?.name ?? sessionId, flushed }
   }
 
   /**
-   * Best-effort answer to "did this text reach the session?".
+   * `probeDeliver` used to live here. It is gone on purpose: it could only ever
+   * answer "yes", because the host's claim() removes the inbox row at the top of
+   * the step — by the time a 15 s timeout could be probed, a delivered message is
+   * gone from the queue whether it arrived or not, and "no" made the bridge tell
+   * the user to re-send an instruction that had already run.
    *
-   * It can only ever say YES with confidence. The host's `claim()` removes an
-   * inbox row at the top of the step, so a message that WAS delivered is gone
-   * from the queue long before a 15-second timeout could be probed — answering
-   * `false` there is a lie in the common case, and it used to make the bridge
-   * tell the user "这条没送进去，请重发一次" for a message that was already
-   * running (so the re-send executes the same instruction twice).
-   *
-   * So: `present: true` when the message is still queued, `present: null`
-   * (unknown) otherwise. No caller may read null as a failure.
+   * The question it was trying to answer is now a recorded state: `uncertain` in
+   * the delivery ledger (lib/deliverylog.js), which is never retried on its own.
    */
-  probeDeliver(sessionId, text) {
-    const agent = this.ctx.agents?.get?.(sessionId)
-    if (agent === undefined) return { present: null, reason: 'no-live-agent' }
-    const inbox = agent.inbox
-    if (inbox === undefined || inbox === null) return { present: null, reason: 'inbox-unreadable' }
-    const rows = [
-      ...(Array.isArray(inbox.nextTurn) ? inbox.nextTurn : []),
-      ...(Array.isArray(inbox.nextStep) ? inbox.nextStep : []),
-    ]
-    // Compare the visible TEXT of each queued message. The old version compared
-    // `JSON.stringify(content)` with the raw text, so any body containing a
-    // newline, a quote or a backslash could never match.
-    const hit = rows.some((message) => inboxText(message).includes(text))
-    return hit ? { present: true } : { present: null, reason: 'not-in-queue' }
-  }
 
   async cancelTurn(sessionId) {
     const result = await this.ctx.sessionController.resolveAgent(sessionId)
@@ -645,6 +714,39 @@ class Bridge {
       return { ok: true }
     } catch (error) {
       return { ok: false, error: String(error && error.message) }
+    }
+  }
+
+  /**
+   * Run a HOST slash command against one session's agent.
+   *
+   * `ctx.commands.execute(agent, line, attachments, signal)` is the only path that
+   * runs a command; it takes an Agent, so the bound session is reached through the
+   * same resolveAgent() the other tools use. `undefined` means the registry has no
+   * such command on this deployment — the caller turns that into one sentence, not
+   * into a branch matrix.
+   */
+  async runHostCommand(sessionId, line, { timeoutMs = 120_000 } = {}) {
+    const registry = this.ctx.get?.('commands')
+    if (registry === undefined || typeof registry.execute !== 'function') {
+      return { ok: false, error: 'no-command-service' }
+    }
+    const resolved = await this.ctx.sessionController.resolveAgent(sessionId)
+    if (resolved.error !== undefined) return { ok: false, error: codeOf(resolved.error) }
+    const agent = resolved.agent
+    if (agent === undefined || agent.session?.id !== sessionId) return { ok: false, error: 'route-mismatch' }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+      const execution = await registry.execute(agent, line, [], controller.signal)
+      if (execution === undefined) return { ok: false, error: 'unknown-command' }
+      const result = execution.result ?? {}
+      if (result.kind === 'success') return { ok: true, text: String(result.text ?? '') }
+      return { ok: false, error: 'command-failed', text: String(result.text ?? '') }
+    } catch (error) {
+      return { ok: false, error: 'command-threw', text: String(error && error.message) }
+    } finally {
+      clearTimeout(timer)
     }
   }
 
@@ -810,6 +912,7 @@ function inboxText(message) {
   }
   return parts.join('')
 }
+
 
 /**
  * The name and version this plugin is actually running, read from its own

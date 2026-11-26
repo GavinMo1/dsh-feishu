@@ -868,6 +868,11 @@ class Relay {
         // delivered or not. So this branch never claims a verdict: the received
         // mark comes off and nothing is put in its place.
         log('deliver-unknown', { sessionId, messageId: event.messageId, code })
+        // The ledger is where "we could not tell" belongs: one row, never retried
+        // automatically.
+        void this.channel.request('recordDelivery', {
+          messageId: event.messageId, sessionId, chatId: event.chatId, status: 'uncertain', reason: 'ipc-timeout', text,
+        }).catch(() => {})
         await this.ack(event, receiptFor({ delivery: 'unknown' }))
         return
       }
@@ -1152,6 +1157,8 @@ class Relay {
       case '/status': return this.commandStatus(event)
       case '/steer': return this.commandSteer(parsed.args, event)
       case '/diag': return this.commandDiag(event)
+      case '/delivery': return this.commandDelivery(parsed.args, event)
+      case '/compact': return this.commandCompact(parsed.args, event)
       default: return this.sendNotice({ chatId: event.chatId, text: helpText() })
     }
   }
@@ -1319,6 +1326,64 @@ class Relay {
     })
   }
 
+  /**
+   * `/compact` — run the HOST command, never a prompt.
+   *
+   * `agent.followup('/compact')` would hand the model a line of text; the command
+   * registry is the only thing that actually compacts. The host answers with
+   * English (or with `unknown-command` when the deployment does not compose it),
+   * so every path is translated here — the group never sees a raw code.
+   */
+  async commandCompact(args, event) {
+    const routed = await this.channel.request('resolveChat', { chatId: event.chatId })
+    if (routed.unmapped === true) {
+      await this.sendNotice({ chatId: event.chatId, text: '这个群还没绑会话，没法压缩。' })
+      return
+    }
+    // The host's /compact takes no arguments today; passing them through would just
+    // come back as a usage error, so they are dropped with a note.
+    const extra = String(args ?? '').trim()
+    const result = await this.channel.request('runCommand', { sessionId: routed.sessionId, line: '/compact' })
+      .catch((error) => ({ ok: false, error: String(error && error.message) }))
+    log('compact-requested', { sessionId: routed.sessionId, ok: result?.ok === true, error: result?.error })
+    await this.sendNotice({ chatId: event.chatId, text: compactOutcomeText(result, extra) })
+  }
+
+  async commandDelivery(args, event) {
+    const word = String(args ?? '').trim()
+    if (word === '') {
+      const listing = await this.channel.request('deliveryLog', { limit: 10 })
+      const rows = Array.isArray(listing?.entries) ? listing.entries : []
+      if (rows.length === 0) {
+        await this.sendNotice({ chatId: event.chatId, text: '投递账本还是空的。\n用法：`/delivery` 看最近 10 条；`/delivery retry <id>` 重发某条的文字。' })
+        return
+      }
+      const lines = rows.map((row) => `- ${row.line}`)
+      await this.sendNotice({
+        chatId: event.chatId,
+        text: ['最近 10 条投递（id 前缀 · 时间 · 状态 · 会话）', ...lines, '', '补发：`/delivery retry <id>`（只重发文字，不重跑工具）；`uncertain` 的条目要加 `--force`。'].join('\n'),
+      })
+      return
+    }
+    const parts = word.split(/\s+/)
+    if (parts[0] !== 'retry' || parts[1] === undefined) {
+      await this.sendNotice({ chatId: event.chatId, text: '用法：`/delivery` 看账本；`/delivery retry <id> [--force]` 重发文字。' })
+      return
+    }
+    const force = parts.includes('--force')
+    const result = await this.channel.request('retryDelivery', { messageId: parts[1], force }).catch((error) => ({ ok: false, error: String(error && error.message) }))
+    const text = result?.ok === true
+      ? '已把这条的文字重新投进会话（工具没有重跑）。'
+      : result?.error === 'uncertain-needs-confirmation'
+        ? '这条的结果不确定，补发可能让同一件事跑两遍；确认要发就加 `--force`。'
+        : result?.error === 'already-delivered'
+          ? '这条已经确认送达，不用补发。'
+          : result?.error === 'unknown-id'
+            ? '账本里没有这个 id（用 `/delivery` 看前缀）。'
+            : `补发失败：${result?.error ?? '未知原因'}`
+    await this.sendNotice({ chatId: event.chatId, text })
+  }
+
   async commandStatus(event) {
     const routed = await this.channel.request('resolveChat', { chatId: event.chatId })
     const card = this.cards.get(routed.sessionId ?? '')
@@ -1355,6 +1420,46 @@ class Relay {
   }
 }
 
+/**
+ * Turn one /compact outcome into a sentence a human can act on.
+ *
+ * The host speaks English ("Compacted 37 history items (~12000 tokens)") and its
+ * failures are six named codes rendered as prose; neither belongs in a chat
+ * unfiltered. `busy` is NOT a failure here — it is the normal state of a session
+ * that is running, and retrying would only race it.
+ */
+export function compactOutcomeText(result, extra = '') {
+  const suffix = extra === '' ? '' : '（这个版本不接受参数，已忽略）'
+  if (result?.ok === true) {
+    const text = String(result.text ?? '')
+    const compacted = /Compacted (\d+) history items \(~(\d+) tokens\)/.exec(text)
+    if (compacted !== null) {
+      return `压完了，收掉 ${compacted[1]} 条历史（约 ${formatTokens(Number(compacted[2]))} tokens）${suffix}`
+    }
+    if (/No compactable history/i.test(text)) return '没有可压缩的历史——这段对话还太短。'
+    return text === '' ? '压缩完成。' : `压缩完成：${text}`
+  }
+  if (result?.error === 'unknown-command' || result?.error === 'no-command-service') {
+    return '这台 DSH 没有 /compact：需要启用 compaction-basic 与 command-compact 两个插件。'
+  }
+  if (result?.error === 'session/not-found' || result?.error === 'route-mismatch') {
+    return '这个会话当前打不开，压不了。'
+  }
+  const detail = String(result?.text ?? '')
+  if (/active compaction|not idle/i.test(detail)) return '这个会话正忙（正在跑，或已经在压缩），等它停下来再压。'
+  if (/cancelled/i.test(detail)) return '这次压缩被取消了。'
+  if (/changed before it could be replaced/i.test(detail)) return '历史在压缩过程中变了，没有替换，可以再试一次。'
+  if (/useful summary/i.test(detail)) return '没能生成有用的摘要，历史没动。'
+  if (/did not finish cleanly/i.test(detail)) return '压缩没干净收尾，历史可能变动了一部分，先看看会话再决定要不要重试。'
+  if (/could not be saved/i.test(detail)) return '压完了，但会话没存下来。'
+  return `压缩失败：${detail === '' ? (result?.error ?? '未知原因') : detail}`
+}
+
+function formatTokens(count) {
+  if (!Number.isFinite(count)) return '?'
+  return count >= 1000 ? `${Math.round(count / 100) / 10}k` : String(count)
+}
+
 function describeAttachment(resource, savedPath) {
   if (resource.type === 'image') return `[飞书图片] ${savedPath}\n（用 read_image 打开）`
   if (/\.gif$/i.test(resource.name)) return `[飞书动图] ${savedPath}\n（动图，可用 ffmpeg 抽帧成多张图再 read_image）`
@@ -1375,6 +1480,8 @@ function helpText() {
     '`/rename <新名>` 改飞书群名与映射显示名',
     '`/status` 连接态、当前会话、用量',
     '`/diag` 通链路自检',
+    '`/delivery` 投递账本；`/delivery retry <id> [--force]` 补发文字',
+    '`/compact` 压缩这个会话的历史（走宿主命令，不是发提示词）',
     '`/help` 这张表',
     '',
     '直接在群里发文字就是给会话下指令；丢图片/文件/视频进群就是给它材料。',

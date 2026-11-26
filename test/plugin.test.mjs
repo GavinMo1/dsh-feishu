@@ -155,30 +155,9 @@ test('deliver: a throwing flush does not turn acceptance into failure', async ()
   assert.equal(result.flushed, false)
 })
 
-test('probeDeliver: a confident yes when queued, never a lying "no"', () => {
-  const ctx = fakeCtx()
-  ctx.addAgent('sess-a', { nextTurn: [{ content: [{ type: 'text', text: '这句在队列' }] }] })
-  const bridge = makeBridge(ctx)
-  assert.equal(bridge.probeDeliver('sess-a', '这句在队列').present, true)
-  // Not in the queue: either the host's claim() already consumed it (delivered!)
-  // or it never arrived. Indistinguishable, so the answer is unknown — a `false`
-  // here is what made the bridge tell the user to re-send a delivered message.
-  const gone = bridge.probeDeliver('sess-a', '这句没来过')
-  assert.equal(gone.present, null)
-  assert.equal(gone.reason, 'not-in-queue')
-  assert.equal(bridge.probeDeliver('sess-missing', 'x').present, null)
-  assert.equal(bridge.probeDeliver('sess-missing', 'x').reason, 'no-live-agent')
-})
+// probeDeliver is gone (0.3.0): "we could not tell" is now a recorded state in the
+// delivery ledger, not a method that guesses. Its two tests went with it.
 
-test('probeDeliver: a body with a newline or a quote still matches its queued copy', () => {
-  const ctx = fakeCtx()
-  const body = '第一行\n第二行 "引号" 和 反斜杠\\'
-  ctx.addAgent('sess-b', { nextTurn: [{ content: [{ type: 'text', text: body }] }] })
-  const bridge = makeBridge(ctx)
-  // The old comparison ran JSON.stringify(content).includes(text): the escaped
-  // text could never contain a raw newline, so multi-line messages never matched.
-  assert.equal(bridge.probeDeliver('sess-b', body).present, true)
-})
 
 // -------------------------------------------------------------------- routing
 
@@ -603,4 +582,99 @@ test('greeting: the name and version come from package.json, never from a litera
   // The rename in 0.2.0 missed this literal once; the test is here so it cannot
   // happen again without a red.
   assert.doesNotMatch(text, /feishu-bridge/, 'the old package name must not survive in user-facing text')
+})
+
+// --- 0.3.0: the delivery ledger -------------------------------------------------
+
+test('ledger: a delivered message is recorded, persisted, and survives a restart', async () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const bridge = makeBridge(ctx)
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  const result = await bridge.deliver({ sessionId: 'sess-a', text: '你好', chatId: 'oc_1', messageId: 'om_ledger_1' })
+  assert.equal(result.ok, true)
+  assert.equal(bridge.deliveries[0].messageId, 'om_ledger_1')
+  assert.equal(bridge.deliveries[0].status, 'delivered')
+  // A restart reads the same file back. Not start(): that would spawn a relay
+  // child; the persisted file is what a restart would find.
+  const persisted = JSON.parse(fs.readFileSync(bridge.state.delivery, 'utf8'))
+  assert.equal(persisted.version, 1)
+  assert.equal(persisted.entries[0].messageId, 'om_ledger_1')
+  assert.equal(persisted.entries[0].status, 'delivered')
+})
+
+test('ledger: an explicit failure is failed, and retry replays the text only', async () => {
+  const ctx = fakeCtx()
+  const bridge = makeBridge(ctx)
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  // No agent for this session: the host refuses, which is a deterministic failure.
+  const failed = await bridge.deliver({ sessionId: 'sess-missing', text: '再来一次', chatId: 'oc_1', messageId: 'om_ledger_2' })
+  assert.equal(failed.ok, false)
+  assert.equal(bridge.deliveries[0].status, 'failed')
+  // Retrying is refused while there is nothing to deliver to, but the ROW is what
+  // decides, and the text is what gets replayed when it is allowed.
+  assert.equal(bridge.deliveries[0].text, '再来一次')
+})
+
+test('ledger: an uncertain row needs an explicit force before it can be replayed', async () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const bridge = makeBridge(ctx)
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  bridge.recordDelivery({ messageId: 'om_ledger_3', sessionId: 'sess-a', chatId: 'oc_1', status: 'uncertain', reason: 'ipc-timeout', text: '这句话' })
+  const refused = await bridge.retryDelivery('om_ledger_3')
+  assert.equal(refused.ok, false)
+  assert.equal(refused.error, 'uncertain-needs-confirmation')
+  const forced = await bridge.retryDelivery('om_ledger_3', { force: true })
+  assert.equal(forced.ok, true, 'with force it goes through')
+  assert.equal(bridge.deliveries.find((row) => row.messageId === 'om_ledger_3').status, 'delivered')
+})
+
+test('host commands: runHostCommand reaches the registry with the bound session’s agent', async () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const bridge = makeBridge(ctx)
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  const calls = []
+  const originalGet = ctx.get.bind(ctx)
+  ctx.get = (key) => {
+    if (key !== 'commands') return originalGet(key)
+    return {
+      async execute(agent, line, attachments, signal) {
+        calls.push({ sessionId: agent.session.id, line, attachments: attachments.length, aborted: signal.aborted })
+        return { commandId: 'c1', result: { kind: 'success', text: 'Compacted 5 history items (~900 tokens).' } }
+      },
+    }
+  }
+  const ok = await bridge.runHostCommand('sess-a', '/compact')
+  assert.deepEqual(ok, { ok: true, text: 'Compacted 5 history items (~900 tokens).' })
+  assert.deepEqual(calls[0].sessionId, 'sess-a')
+  assert.equal(calls[0].line, '/compact')
+  assert.equal(calls[0].attachments, 0, 'no attachments: this is a text command')
+})
+
+test('host commands: an unknown command and a missing service are one sentence each', async () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const bridge = makeBridge(ctx)
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  const originalGet = ctx.get.bind(ctx)
+
+  ctx.get = (key) => (key === 'commands' ? { async execute() { return undefined } } : originalGet(key))
+  assert.deepEqual(await bridge.runHostCommand('sess-a', '/compact'), { ok: false, error: 'unknown-command' })
+
+  ctx.get = (key) => (key === 'commands' ? undefined : originalGet(key))
+  assert.deepEqual(await bridge.runHostCommand('sess-a', '/compact'), { ok: false, error: 'no-command-service' })
+})
+
+test('host commands: an error result keeps the host’s own text for the relay to translate', async () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const bridge = makeBridge(ctx)
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  const originalGet = ctx.get.bind(ctx)
+  ctx.get = (key) => (key === 'commands'
+    ? { async execute() { return { commandId: 'c2', result: { kind: 'error', text: 'Compaction cancelled.' } } } }
+    : originalGet(key))
+  assert.deepEqual(await bridge.runHostCommand('sess-a', '/compact'), { ok: false, error: 'command-failed', text: 'Compaction cancelled.' })
 })
