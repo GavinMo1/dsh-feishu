@@ -811,8 +811,6 @@ function inboxText(message) {
   return parts.join('')
 }
 
-let cachedIdentity
-
 /**
  * The name and version this plugin is actually running, read from its own
  * package.json.
@@ -820,9 +818,13 @@ let cachedIdentity
  * Both are written into the greeting so "which build am I talking to?" has an
  * answer in the chat. Reading the name from the manifest is the point: a rename
  * that leaves a string literal behind is exactly the bug this avoids.
+ *
+ * Deliberately NOT cached: a re-apply (plugin toggle) reuses this module, and a
+ * cached identity then reports the version the process started with — which is
+ * how the greeting said 0.2.2 after 0.2.3 had already been installed. One small
+ * file read, once per group per start, is not worth that failure mode.
  */
 export function bridgeIdentity() {
-  if (cachedIdentity !== undefined) return cachedIdentity
   let name = 'dsh-feishu'
   let version = '未知'
   try {
@@ -830,8 +832,7 @@ export function bridgeIdentity() {
     if (typeof pkg.name === 'string' && pkg.name !== '') name = pkg.name
     if (typeof pkg.version === 'string' && pkg.version !== '') version = pkg.version
   } catch { /* keep the defaults */ }
-  cachedIdentity = { name, version }
-  return cachedIdentity
+  return { name, version }
 }
 
 /** The version alone, for log lines that already say which side they are on. */

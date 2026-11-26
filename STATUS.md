@@ -210,3 +210,9 @@ node test/smoke.mjs        (FEISHU_BRIDGE_STATE=<temp>)
 - 0.2.0 改名漏了一处：重启问候硬编码 `feishu-bridge 0.2.1`。现在**名字和版本都从本插件 `package.json` 读**（`bridgeIdentity()`，一次读取缓存），`greetingText()` 用 `packageName` 入参，测试钉住「含 manifest 的 name 与 version，且不含字面量 `feishu-bridge`」。
 - `export const name` 从 `'feishu-bridge'` 改成 `'dsh-feishu'`，与包名对齐；`cordis.patch.yml` 的 **`id: feishu-bridge` 不动**（改 id 会在 profile 里留孤儿条目）。
 - 顺手把 mock 宿主的示例文案里那处 `feishu-bridge` 也改了；`lib.test.mjs` 里临时目录前缀那种测试产物名字留着（不可见、不影响任何断言）。
+
+## 0.2.3 —— 两份文档（+ 目录改名未落地）
+（2026-11-26）
+- **`AGENTS.md`（本目录）**：给「替你装/改/排障的 Agent」的合同 —— 装配边界、8 条不变量、五步验证清单、误诊手册（每条都真机撞过）。
+- **`NOTES-COMPETITORS.md`**：六个同类插件的调研结论，只留「为什么这么设计」与「还有哪些坑没人踩过」；已经落地到代码里的条目（审批回传、名称/版本读 manifest、重启问候、附件扩展名、粗体降级…）**不写进去**，代码里有就是有。
+- **目录改名 `plugins/feishu-bridge` → `plugins/dsh-feishu` 未落地**：`git mv` 之后 `plugin_manager set_plugin` 返回 `application:"restart-required"`、`restartReason:"package-moved"` —— 在线重载不吃「包目录被移动」这件事。按既定纪律**立刻回滚目录名与 profile link**，桥随后 reload 恢复（`ready` + `announced`）。改名要等一次 DSH 重启窗口再做。
