@@ -37,7 +37,7 @@
 6. **一轮一张进度卡**：创建有 in-flight 门闩（并发两次 update 也只建一张），patch 遵守 `card_patch_min_interval_ms`。
 7. **`cordis.patch.yml` 的 `id` 与包名是两件事**：`id: feishu-bridge` 是 profile 条目标识，**改名会留孤儿条目**；包名是 `dsh-feishu`。
 8. **`bridge/` 与 `lib/` 只许 `node:` 内置**（`@larksuiteoapi/node-sdk` 是唯一运行时依赖，且它不是内置的例外——它就在 `dependencies` 里）。
-9. **谁最后说话，谁回答问题**：`user-questions/request` 只在「该会话最近一次输入来自飞书且在 10 分钟内」时才抢。来源只记在内存里，重启后是「未知」，未知就不抢。**没有「等 N 秒没人答就交给桌面」的兜底**——一个问题只能有一个归属，否则两边能同时答。
+9. **谁最后说话，谁回答问题**：`user-questions/request` 只在「该会话最近一次输入来自飞书且在 10 分钟内」时才抢。来源只记在内存里，重启后是「未知」，未知就不抢。**没有「等 N 秒没人答就交给桌面」的兜底**——一个问题只能有一个归属，否则两边能同时答。来源判定有两条硬规矩（0.4.5 因此出过真机 bug）：**① 只有 `source.kind === 'user'` 的 `user/message` 才算「人说的话」**——宿主把 `time-context` / `runtime-context` / `agent-instructions` / 对端 `agent-message` 也投影成 `user/message`，它们与「谁在键盘前」无关；空文本同样不算。**② 3 秒回音窗内 `desktop` 不得覆盖 `feishu`**（投递与它引发的事件相差毫秒级，人打字是秒级）。
 10. **指示灯路由必须自鉴权**：DSH 的具名路由**先应答、后检查**，`/dsh-feishu/bound` 里那句 `connection.requestRejection` 是它唯一的门。拿不到 verdict 就 403，**永不退化成「不鉴权也回答」**。
 11. **一条提问只能被答一次**：群卡与桌面面板都经 `lib/questiondesk.js` 交答案（文字回复与超时同路），entry 只离开一次，另一边被告知 `closed` 与 `by`。**不要在 `index.js` 或 `client.js` 里另存一份「这问题还开着吗」**——那就是第二个真相。
 

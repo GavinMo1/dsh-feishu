@@ -348,21 +348,70 @@ test('question: thirty minutes after a Feishu message it is the desktop turn', a
   assert.equal(sent.filter((item) => item.name === 'question/request').length, 0)
 })
 
-test('question: the origin comes from the message itself, not from a second guess', () => {
+/** A `user/message` event as the host writes one for a human prompt. */
+const humanMessage = (text) => ({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text }] } })
+
+test('question: the origin comes from the message itself, and only a human prompt counts', () => {
   const ctx = fakeCtx()
   ctx.addAgent('sess-a')
   const bridge = makeBridge(ctx)
   const session = ctx.agents.get('sess-a').session
   // What deliver() writes.
-  bridge.noteOriginFromEvent(session, { type: 'user/message', data: { content: [{ type: 'text', text: '[飞书群消息 ou_owner @ oc_1]\n跑一下测试' }] } })
+  bridge.noteOriginFromEvent(session, humanMessage('[飞书群消息 ou_owner @ oc_1]\n跑一下测试'))
   assert.equal(bridge.questionOriginVerdict('sess-a').claim, true)
-  // What the GUI writes.
-  bridge.noteOriginFromEvent(session, { type: 'user/message', data: { content: [{ type: 'text', text: '跑一下测试' }] } })
+  // What the GUI writes — but past the echo window, so it is a person speaking.
+  bridge.noteOrigin('sess-a', 'feishu', Date.now() - 10_000)
+  bridge.noteOriginFromEvent(session, humanMessage('跑一下测试'))
   assert.deepEqual(bridge.questionOriginVerdict('sess-a'), { claim: false, reason: 'desktop', ageSeconds: 0 })
   // Anything that is not a user message changes nothing.
   bridge.noteOrigin('sess-a', 'feishu')
   bridge.noteOriginFromEvent(session, { type: 'turn/start', data: { turn: 1 } })
   assert.equal(bridge.questionOriginVerdict('sess-a').claim, true)
+})
+
+test('question: synthetic context right after a delivery does not steal the origin (0.4.5 regression)', () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const bridge = makeBridge(ctx)
+  const session = ctx.agents.get('sess-a').session
+  // The real sequence from the field: the delivered message, then — 2 ms later —
+  // the host's own timestamp projection, both as `user/message`.
+  bridge.noteOriginFromEvent(session, humanMessage('[飞书群消息 ou_fc4c4f7f09227f77994f5896bf7ea9f6 @ oc_5cf4e20aee92af8c024eb8d68c44c189]\nhi'))
+  bridge.noteOriginFromEvent(session, {
+    type: 'user/message',
+    data: { source: { kind: 'time-context' }, content: [{ type: 'text', text: 'Time sampled while preparing turn 235, step 1: 2026-11-26T18:17:00+08:00[Asia/Shanghai]' }] },
+  })
+  // Before the fix this was `desktop` and the question never reached the phone.
+  assert.equal(bridge.questionOriginVerdict('sess-a').claim, true)
+
+  // The other synthetic kinds behave the same, and so does an empty human prompt.
+  for (const kind of ['runtime-context', 'agent-instructions', 'agent-message']) {
+    bridge.noteOriginFromEvent(session, { type: 'user/message', data: { source: { kind }, content: [{ type: 'text', text: 'whatever' }] } })
+    assert.equal(bridge.questionOriginVerdict('sess-a').claim, true, `${kind} must not claim the origin`)
+  }
+  bridge.noteOriginFromEvent(session, humanMessage('   '))
+  assert.equal(bridge.questionOriginVerdict('sess-a').claim, true, 'an empty prompt says nothing about who is typing')
+})
+
+test('question: inside the echo window a desktop verdict cannot overwrite feishu, outside it can', () => {
+  const ctx = fakeCtx()
+  const bridge = makeBridge(ctx)
+  const now = Date.now()
+  const seed = (msAgo) => bridge.noteOrigin('sess-a', 'feishu', now - msAgo)
+  // A delivery echo (half a second later) is not a person.
+  seed(500)
+  bridge.noteOrigin('sess-a', 'desktop')
+  assert.equal(bridge.questionOriginVerdict('sess-a').claim, true, 'the delivery keeps the origin')
+  // Just inside the window: still the same turn starting up, still not a person.
+  seed(2000)
+  bridge.noteOrigin('sess-a', 'desktop')
+  assert.equal(bridge.questionOriginVerdict('sess-a').claim, true)
+  // Past the window the later speaker wins, whichever side they are on.
+  seed(10_000)
+  bridge.noteOrigin('sess-a', 'desktop')
+  assert.equal(bridge.questionOriginVerdict('sess-a').claim, false)
+  bridge.noteOrigin('sess-a', 'feishu')
+  assert.equal(bridge.questionOriginVerdict('sess-a').claim, true, 'and back again')
 })
 
 test('approval: nothing is auto-allowed any more — no channel means cancelled', async () => {

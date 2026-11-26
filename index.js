@@ -55,6 +55,16 @@ const QUESTION_ORIGIN_WINDOW_MS = 10 * 60 * 1000
 const ORIGIN_MEMORY_LIMIT = 64
 
 /**
+ * How long a `feishu` origin is protected from a `desktop` verdict.
+ *
+ * A delivery and the session events it causes are milliseconds apart (measured:
+ * 2 ms between the delivered message and the `time-context` projection); a human
+ * at the keyboard takes seconds. Inside this window a `desktop` classification is
+ * an echo, not a person, and it must not cost the phone the next question.
+ */
+const ORIGIN_ECHO_WINDOW_MS = 3000
+
+/**
  * Where the sidebar indicator reads the binding table from.
  *
  * A GET-only route on the Host's own web carrier. `dsh-client-modules` serves the
@@ -683,30 +693,75 @@ class Bridge {
    * Remember where one session's most recent user input came from.
    *
    * `feishu` is known for certain (this file produced that message); `desktop` is
-   * everything else, which in a single-machine setup means the GUI or a tool call.
+   * everything else, which in a single-machine setup means the GUI.
    * In memory only — see the comment in the constructor.
+   *
+   * One guard, and it is the whole reason this is a method instead of a Map write:
+   * **a `desktop` verdict does not overwrite a `feishu` verdict inside
+   * `ORIGIN_ECHO_WINDOW_MS`.** A Feishu delivery and the events it causes land
+   * within milliseconds of each other; a human at the keyboard takes seconds to
+   * type. Anything faster than the window is an echo of the delivery we just made,
+   * not somebody else speaking — and letting it through costs the phone the
+   * question, which is the only reason this plugin exists.
    */
   noteOrigin(sessionId, origin, at = Date.now()) {
     if (typeof sessionId !== 'string' || sessionId === '') return
+    const previous = this.origins.get(sessionId)
+    if (
+      origin === 'desktop'
+      && previous !== undefined
+      && previous.origin === 'feishu'
+      && at - previous.at < ORIGIN_ECHO_WINDOW_MS
+    ) {
+      // Kept silent on purpose: this fires on ordinary deliveries and would
+      // otherwise be the noisiest line in the log.
+      return
+    }
     this.origins.delete(sessionId)
     this.origins.set(sessionId, { origin, at })
     while (this.origins.size > ORIGIN_MEMORY_LIMIT) {
       this.origins.delete(this.origins.keys().next().value)
+    }
+    if (previous === undefined || previous.origin !== origin) {
+      // Only transitions are logged: every delivery would otherwise write a line.
+      log('origin-changed', { sessionId, from: previous?.origin ?? 'none', to: origin })
     }
   }
 
   /**
    * Classify a `user/message` session event.
    *
-   * `deliver()` prefixes its text with an unfakeable provenance line, so that case
-   * is recognised by its prefix. `/steer` has no sender to name, so its text is
-   * remembered in `injected` for the one event it will produce.
+   * Three rules, in this order — the order is the fix for a real misjudgement
+   * (0.4.5: a question went to the desktop four seconds after a Feishu message):
+   *
+   * 1. **Only `source.kind === 'user'` counts.** The host also projects synthetic
+   *    context as `user/message` — `time-context`, `runtime-context`,
+   *    `agent-instructions`, peer `agent-message` — and those say nothing about
+   *    where the human is. A `time-context` line landing 2 ms after a delivery
+   *    used to flip the origin to `desktop`.
+   * 2. **Empty text says nothing either.** A user-role message with no text (seen
+   *    right beside real prompts) is not a statement about who is typing.
+   * 3. Then: our own unforced prefix means Feishu; anything else human means the
+   *    desktop. `/steer` has no sender to name, so its text is remembered in
+   *    `injected` for the one event it will produce.
    */
   noteOriginFromEvent(session, event) {
     if (event?.type !== 'user/message') return
     const sessionId = session?.id
     if (typeof sessionId !== 'string' || sessionId === '') return
-    const text = inboxText(event.data)
+    const data = event.data
+    const kind = data?.source?.kind
+    if (kind !== 'user') {
+      // The head is logged because it is synthetic context (a timestamp line, a
+      // peer's message), never something the user typed at the keyboard.
+      log('origin-ignored', { sessionId, kind: kind ?? 'none', head: inboxText(data).replace(/\s+/g, ' ').slice(0, 20) })
+      return
+    }
+    const text = inboxText(data)
+    if (text.trim() === '') {
+      log('origin-ignored', { sessionId, kind: 'user', reason: 'empty' })
+      return
+    }
     if (this.injected.delete(text)) {
       this.noteOrigin(sessionId, 'feishu')
       return

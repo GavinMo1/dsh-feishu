@@ -173,7 +173,7 @@ pnpm install
 | 卡片不更新 | 单群 5 QPS 被占满，看 `/diag` 的调用计数 |
 | 所有飞书调用一起报错，像权限问题 | 免费租户配额烧完（`99991403`）：看 `/diag` 计数，别这时候去改权限 |
 | 桥看着在跑但群里没反应 | 群没绑定 / 群已经没了（解散或机器人被移出）/ 白名单没含这个人。先 `/status` |
-| 提问没到手机 | 那是有意的：看日志里 `question-deferred-to-desktop` 一行 |
+| 提问没到手机 | 多数是有意的：日志里 `question-deferred-to-desktop` 那行写了原因（`desktop` / `stale` / `no-record`）。同一段时间里还有 `origin-ignored`（合成上下文被跳过）与 `origin-changed`（来源真的换了侧面）两行可对账，它们只记类型与 20 字以内的开头，不记你的正文 |
 | 日志第一行就是 `{"event":"api-shape-mismatch","missing":[...]}` | 你这版 DSH 与这版插件不匹配，**桥根本没有起来**（不是配置问题）。`missing` 列出宿主缺了哪个方法，见下 |
 
 > **验过的版本**：本插件在 **DSH NEXT `2.0.24-next`** 上验过（宿主接口哨兵也是对这一版跑的）；`package.json` 里声明的 peer 范围是 `@deepseek-ai/dsh-llm >=0.2.2-rc.5 <0.3.0-0`。
