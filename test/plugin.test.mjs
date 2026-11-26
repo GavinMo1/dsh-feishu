@@ -254,26 +254,45 @@ test('listSessions: a subagent child is not offered, and its parent still is', a
   assert.deepEqual(sessions.map((session) => session.sessionId), ['session-aaaa1111-parent'])
 })
 
-test('listSessions: a row carrying only parentSessionId is filtered, and so is one carrying only origin', async () => {
-  // The two criteria come from two independent header fields (`listFields()` in
-  // `dsh-api-session-controller/src/list.ts`), so a host that projects only one of
-  // them must not be able to reintroduce subagent rows. Both cases are covered
-  // here because each fails on a different host version.
+test('listSessions: a row carrying only parentSessionId keeps its place when the parent is an ordinary session', async () => {
+  // The core of the second revision: the host says presence of `parentSession`
+  // does not classify a session as a subagent (`dsh-session/src/types.ts`), and a
+  // forked ordinary session is exactly that shape — `parentSession` set, no
+  // `origin`. The desktop sidebar keeps such a row, so `/bind` must too.
   const ctx = fakeCtx({
     sessions: [
       { sessionId: 'session-cccc3333-parent', cwd: 'D:\\work\\alpha', running: false },
-      // `parentSessionId` only: no `origin` at all.
-      { sessionId: 'session-dddd4444-parentonly', cwd: 'D:\\work\\alpha', parentSessionId: 'session-cccc3333-parent' },
-      // `origin` only: no `parentSessionId`.
-      { sessionId: 'session-eeee5555-originonly', cwd: 'D:\\work\\alpha', origin: 'subagent' },
-      { sessionId: 'session-ffff6666-sibling', cwd: 'D:\\work\\beta', running: false },
+      { sessionId: 'session-dddd4444-fork', cwd: 'D:\\work\\alpha', parentSessionId: 'session-cccc3333-parent' },
     ],
   })
   const bridge = makeBridge(ctx)
   const { sessions } = await bridge.listSessions()
   assert.deepEqual(
     sessions.map((session) => session.sessionId),
-    ['session-cccc3333-parent', 'session-ffff6666-sibling'],
+    ['session-cccc3333-parent', 'session-dddd4444-fork'],
+  )
+})
+
+test('listSessions: a child with no origin is still filtered when its parent is a subagent', async () => {
+  // Degraded-host path: a version that projects `parentSessionId` but not
+  // `origin` on the child row. The parent is authoritative there, so the child is
+  // caught — and `origin` still catches the child that carries no parent id at all.
+  const ctx = fakeCtx({
+    sessions: [
+      { sessionId: 'session-cccc3333-parent', cwd: 'D:\\work\\alpha', running: false },
+      { sessionId: 'session-eeee5555-child', cwd: 'D:\\work\\alpha', origin: 'subagent', parentSessionId: 'session-cccc3333-parent' },
+      // No `origin` on this row; the parent above is a known subagent.
+      { sessionId: 'session-7777aaaa-noorigin', cwd: 'D:\\work\\alpha', parentSessionId: 'session-eeee5555-child' },
+      // `origin` only: no `parentSessionId` to triangulate with.
+      { sessionId: 'session-ffff6666-originonly', cwd: 'D:\\work\\alpha', origin: 'subagent' },
+      { sessionId: 'session-8888bbbb-sibling', cwd: 'D:\\work\\beta', running: false },
+    ],
+  })
+  const bridge = makeBridge(ctx)
+  const { sessions } = await bridge.listSessions()
+  assert.deepEqual(
+    sessions.map((session) => session.sessionId),
+    ['session-cccc3333-parent', 'session-8888bbbb-sibling'],
   )
 })
 

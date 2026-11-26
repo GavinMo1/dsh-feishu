@@ -1151,20 +1151,31 @@ class Bridge {
     const hidden = new Set(archived.map((id) => String(id)))
     // Subagent sessions were the bigger half of the pollution: on the machine this
     // was written on the large majority of durable sessions carry
-    // `origin: 'subagent'`, and `/bind` was offering every one of them. The
-    // desktop sidebar folds them onto the
-    // parent row instead of listing them (`dsh-client-ui-workspace/src/client/tree.ts`,
-    // `sessionVisible`: `origin === 'subagent'` → not a row).
-    // BOTH criteria are checked, deliberately: `listFields()` in
-    // `dsh-api-session-controller/src/list.ts` spreads `parentSessionId` and
-    // `origin` independently, from two different header fields, so a host version
-    // that projects only one of them would let 400 rows back into `/bind` —
-    // whichever one is missing. Checking both is version-proof.
-    // The price, stated so nobody rediscovers it the hard way: a forked ordinary
-    // session also carries `parentSession` (host `dsh-session/src/types.ts`:
-    // "Presence alone does not classify a Session as a subagent"), so forks are
-    // hidden here too, while the sidebar still shows them.
-    const isSubagent = (item) => item.origin === 'subagent' || item.parentSessionId !== undefined
+    // `origin: 'subagent'`, and `/bind` was offering every one of them. The desktop
+    // sidebar folds them onto the parent row instead of listing them
+    // (`dsh-client-ui-workspace/src/client/tree.ts`, `sessionVisible`:
+    // `origin === 'subagent'` → not a row), and `/bind` must agree with the
+    // sidebar: a session visible on the desktop and missing from `/bind` is a
+    // worse bug than one stray row.
+    // `origin` is therefore the authority — the host says so itself
+    // (`dsh-session/src/types.ts`: "Presence alone does not classify a Session as
+    // a subagent; use `origin` for that distinction"), and a forked ordinary
+    // session carries `parentSession` without being a subagent.
+    // `parentSessionId` is only a DEGRADED fallback, for a host version that
+    // projects the parent but not `origin` on a child row: it fires only when the
+    // row has no `origin` at all AND its parent is itself known to be a subagent.
+    // A fork's parent is an ordinary session, so the fork stays visible. (Residual
+    // limit: a host that dropped `origin` from EVERY row leaves nothing to
+    // triangulate against, and then no row is filtered — but such a host predates
+    // the field, and the sidebar would show the same rows.)
+    const subagentIds = new Set(
+      items.filter((item) => item.origin === 'subagent').map((item) => String(item.sessionId)),
+    )
+    const isSubagent = (item) =>
+      item.origin === 'subagent' ||
+      (item.origin === undefined &&
+        item.parentSessionId !== undefined &&
+        subagentIds.has(String(item.parentSessionId)))
     const sessions = items
       .filter((item) => hidden.has(String(item.sessionId)) === false && isSubagent(item) === false)
       .map((item) => {
