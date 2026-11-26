@@ -197,6 +197,19 @@ function log(event, detail = {}) {
   appendLog(logFile, line)
 }
 
+/**
+ * The eight characters a human can read off a session: ids look like
+ * `session-6e7ce218-...`, so slicing from the front returns "session-" for every
+ * one of them.
+ * @param {unknown} raw the full session id.
+ * @returns {string} something short and, unlike "session-", distinguishing.
+ */
+function shortSessionId(raw) {
+  const full = String(raw ?? '')
+  const body = full.startsWith('session-') ? full.slice('session-'.length) : full
+  return body.slice(0, 8)
+}
+
 // ------------------------------------------------------------------- config
 
 function readConfig(configPath) {
@@ -1117,16 +1130,42 @@ class Bridge {
   async listSessions() {
     const rows = (await this.ctx.sessionController.list({}, undefined)) ?? { items: [] }
     const items = Array.isArray(rows.items) ? rows.items : []
-    const sessions = items.map((item) => {
-      let title
-      const live = this.ctx.sessions.get?.(item.sessionId)
-      if (live !== undefined) title = this.ctx.get('sessionTitle')?.get?.(live)?.title
-      if (typeof title !== 'string' || title === '') {
-        const base = typeof item.cwd === 'string' && item.cwd !== '' ? path.basename(item.cwd) : '未命名'
-        title = `${base} · ${String(item.sessionId).slice(0, 8)}`
-      }
-      return { sessionId: item.sessionId, title, cwd: item.cwd, running: item.running === true }
-    })
+    // The host returns EVERY session it knows, live and cold, archived included:
+    // `dsh-api-session-controller/src/list.ts` filters only on `cwd !== undefined`
+    // and sorts by `updatedAt`. Archived sessions are tracked separately by
+    // `workspaceRegistry.archivedSessionIds`, and the desktop sidebar is what
+    // subtracts them. Without this subtraction `/bind` offers the user a list of
+    // several hundred rows, most of which he archived on purpose.
+    // Read through `ctx.get` and swallow the failure: the registry's getter
+    // throws while it is not started yet ("workspace registry is not started
+    // yet"), and a `/bind` that dies on a boot-order detail is worse than a
+    // `/bind` that shows archived sessions for one turn.
+    let archived = []
+    try {
+      const registry = this.ctx.get?.('workspaceRegistry')
+      const ids = registry?.archivedSessionIds
+      if (Array.isArray(ids)) archived = ids
+    } catch (error) {
+      log('archived-unavailable', { detail: String(error && error.message) })
+    }
+    const hidden = new Set(archived.map((id) => String(id)))
+    const sessions = items
+      .filter((item) => hidden.has(String(item.sessionId)) === false)
+      .map((item) => {
+        let title
+        const live = this.ctx.sessions.get?.(item.sessionId)
+        if (live !== undefined) title = this.ctx.get('sessionTitle')?.get?.(live)?.title
+        // `shortId`, not `sessionId.slice(0, 8)`: every id starts with "session-",
+        // so slicing from the front yields "session-" for all of them and the
+        // chat list becomes indistinguishable. Slicing after the prefix gives the
+        // eight characters a human can actually read off the sidebar.
+        const shortId = shortSessionId(item.sessionId)
+        if (typeof title !== 'string' || title === '') {
+          const base = typeof item.cwd === 'string' && item.cwd !== '' ? path.basename(item.cwd) : '未命名'
+          title = `${base} · ${shortId}`
+        }
+        return { sessionId: item.sessionId, shortId, title, cwd: item.cwd, running: item.running === true }
+      })
     return { sessions }
   }
 

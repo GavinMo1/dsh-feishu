@@ -13,7 +13,7 @@ import { Readable } from 'node:stream'
 // Keep every byte these tests write out of the live bridge state directory.
 process.env.FEISHU_BRIDGE_STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-relay-state-'))
 
-import { Relay } from '../bridge/relay.mjs'
+import { Relay, renderChoices, short } from '../bridge/relay.mjs'
 import { createFeishu } from '../bridge/feishu.mjs'
 import { ACK } from '../lib/receipt.js'
 import { files } from '../lib/paths.js'
@@ -116,6 +116,71 @@ test('commands: /status replies without asking the host for a usage method', asy
   assert.match(feishu.texts[0].text, /飞书连接：/)
   assert.match(feishu.texts[0].text, /本群会话：S/)
   assert.equal(channel.requests.some((request) => request.method === 'usage'), false, 'no phantom usage request')
+})
+
+// --- 0.4.6: a session list a human can actually tell apart -------------------
+
+test('short: a raw id and a session row resolve to the same readable fragment', () => {
+  const id = 'session-6e7ce218-9f0a-4c33-8a11-0d2b1e5f7c90'
+  // `id.slice(0, 8)` is the literal "session-" for every id the host hands out.
+  assert.equal(short(id), '6e7ce218')
+  assert.equal(short({ sessionId: id }), '6e7ce218')
+  assert.equal(short({ sessionId: id, shortId: '6e7ce218' }), '6e7ce218')
+  // Ids without the prefix (test fixtures, other hosts) keep their own shape.
+  assert.equal(short('sess-abcdef12'), 'sess-abc')
+  assert.equal(short(undefined), '')
+})
+
+test('bind: the offered list distinguishes rows instead of printing "session-" for all', async () => {
+  const { relay, feishu } = makeRelay({
+    answers: {
+      listSessions: {
+        sessions: [
+          { sessionId: 'session-6e7ce218-aaaa', shortId: '6e7ce218', title: '统筹' },
+          { sessionId: 'session-11112222-bbbb', shortId: '11112222', title: '收尾' },
+        ],
+      },
+    },
+  })
+  await relay.commandBind('', event())
+  const text = feishu.texts.at(-1).text
+  assert.match(text, /（6e7ce218）/)
+  assert.match(text, /（11112222）/)
+  assert.equal(/（session-）/.test(text), false, 'no row is labelled with the shared prefix')
+})
+
+test('bind: a host that does not send shortId still gets a usable fragment', async () => {
+  const { relay, feishu } = makeRelay({
+    answers: { listSessions: { sessions: [{ sessionId: 'session-6e7ce218-aaaa', title: '统筹' }] } },
+  })
+  await relay.commandBind('', event())
+  assert.match(feishu.texts.at(-1).text, /（6e7ce218）/)
+})
+
+test('bind: a long list is cut at 20 rows and says how many are left', async () => {
+  const sessions = Array.from({ length: 25 }, (_, index) => ({
+    sessionId: `session-${String(index).padStart(8, '0')}-xxxx`,
+    title: `会话 ${index}`,
+  }))
+  const { relay, feishu } = makeRelay({ answers: { listSessions: { sessions } } })
+  await relay.commandBind('', event())
+  const text = feishu.texts.at(-1).text
+  assert.equal((text.match(/^- /gm) ?? []).length, 20, 'twenty rows, not a wall of several hundred')
+  assert.match(text, /还有 5 个没列出来/)
+})
+
+test('renderChoices: an empty list keeps the "nothing here" sentence', () => {
+  assert.equal(renderChoices([]), '这台机器上还没有会话。')
+  assert.equal(renderChoices(undefined, '空的'), '空的')
+  assert.deepEqual(renderChoices([{ sessionId: 'sess-abcdef12', title: 'A' }]).split('\n'), ['- A（sess-abc）'])
+})
+
+test('commands: /status shows the readable fragment of the bound session', async () => {
+  const { relay, feishu } = makeRelay({
+    answers: { resolveChat: { sessionId: 'session-6e7ce218-9f0a', sessionName: 'S' } },
+  })
+  await relay.commandStatus({ chatId: 'oc_1' })
+  assert.match(feishu.texts[0].text, /本群会话：S（6e7ce218）/)
 })
 
 test('commands: /diag replies with the host ping result', async () => {

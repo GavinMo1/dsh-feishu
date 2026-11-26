@@ -34,10 +34,12 @@ function fakeCtx(options = {}) {
   const ctx = {
     calls,
     workspacePaths,
+    /** What `workspaceRegistry.archivedSessionIds` reports; tests set it directly. */
+    archivedSessionIds: [],
     get(key) {
       if (key === 'profileContext') return { installAnchor: root }
       if (key === 'sessionTitle') return { get: (session) => ({ title: session.__title }), rename: (session, title) => { session.__title = title } }
-      if (key === 'workspaceRegistry') return { list: () => ctx.workspacePaths.map((workspacePath) => ({ path: workspacePath })) }
+      if (key === 'workspaceRegistry') return { list: () => ctx.workspacePaths.map((workspacePath) => ({ path: workspacePath })), archivedSessionIds: ctx.archivedSessionIds }
       return undefined
     },
     sessionController: {
@@ -207,6 +209,45 @@ test('listSessions: a live session contributes its title, a cold one a usable fa
   assert.equal(sessions[0].title, '统筹')
   assert.match(sessions[1].title, /^beta · sess-col/)
   assert.equal(sessions[0].running, true)
+})
+
+test('listSessions: an archived session is not offered, an unarchived one is', async () => {
+  // The host's `sessionController.list` returns EVERY session it knows, archived
+  // included (`dsh-api-session-controller/src/list.ts` filters only on
+  // `cwd !== undefined`); the desktop sidebar is what subtracts
+  // `workspaceRegistry.archivedSessionIds`. Before this filter `/bind` in a group
+  // answered with several hundred rows, most of them archived on purpose.
+  const ctx = fakeCtx({
+    sessions: [
+      { sessionId: 'session-6e7ce218-aaaa', cwd: 'D:\\work\\alpha', running: false },
+      { sessionId: 'session-11112222-bbbb', cwd: 'D:\\work\\beta', running: false },
+    ],
+  })
+  ctx.archivedSessionIds = ['session-6e7ce218-aaaa']
+  const bridge = makeBridge(ctx)
+  const { sessions } = await bridge.listSessions()
+  assert.deepEqual(sessions.map((session) => session.sessionId), ['session-11112222-bbbb'])
+})
+
+test('listSessions: a broken archive list never takes /bind down with it', async () => {
+  const ctx = fakeCtx({ sessions: [{ sessionId: 'session-33334444-cccc', cwd: 'D:\\work\\gamma' }] })
+  ctx.get = ((original) => (key) => {
+    if (key === 'workspaceRegistry') throw new Error('workspace registry is not started yet')
+    return original(key)
+  })(ctx.get)
+  const bridge = makeBridge(ctx)
+  const { sessions } = await bridge.listSessions()
+  assert.equal(sessions.length, 1, 'the session list survives a registry that is not started')
+})
+
+test('listSessions: shortId skips the "session-" prefix every id shares', async () => {
+  const ctx = fakeCtx({ sessions: [{ sessionId: 'session-6e7ce218-9f0a-4c33-8a11-0d2b1e5f7c90', cwd: 'D:\\work\\alpha' }] })
+  const bridge = makeBridge(ctx)
+  const { sessions } = await bridge.listSessions()
+  // `slice(0, 8)` on the raw id gives the literal "session-" for every session,
+  // which is what made the chat list a column of identical rows.
+  assert.equal(sessions[0].shortId, '6e7ce218')
+  assert.equal(sessions[0].title, 'alpha · 6e7ce218')
 })
 
 test('createSession: a failed create is reported, not thrown into the channel', async () => {

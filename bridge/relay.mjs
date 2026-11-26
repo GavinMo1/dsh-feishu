@@ -47,6 +47,40 @@ function fail(code, reason, detail = {}) {
   process.exit(code)
 }
 
+/**
+ * The eight characters a human can read off a session list. Ids are
+ * `session-6e7ce218-...`, so `id.slice(0, 8)` is the literal string "session-"
+ * for every session — which is what made "/bind" print a list where every row
+ * looked identical.
+ * @param {unknown} value a session id string, or a row carrying `shortId`/`sessionId`.
+ * @returns {string} a short, distinguishing fragment.
+ */
+function short(value) {
+  const candidate = value !== null && typeof value === 'object' ? (value.shortId ?? value.sessionId) : value
+  const full = String(candidate ?? '')
+  const body = full.startsWith('session-') ? full.slice('session-'.length) : full
+  return body.slice(0, 8)
+}
+
+/** `/bind` may offer a list; several hundred rows is not a message, it is a wall. */
+const CHOICE_LIST_LIMIT = 20
+
+/**
+ * Render a session list, truncated so the message stays readable.
+ * @param {Array<{title?: string}>} sessions rows to render.
+ * @param {string} [empty] what to say when there are none.
+ * @returns {string} one bullet per row, plus a count when truncated.
+ */
+function renderChoices(sessions, empty = '这台机器上还没有会话。') {
+  if (!Array.isArray(sessions) || sessions.length === 0) return empty
+  const shown = sessions.slice(0, CHOICE_LIST_LIMIT)
+  const lines = shown.map((session) => `- ${session.title}（${short(session)}）`)
+  if (sessions.length > shown.length) {
+    lines.push(`…还有 ${sessions.length - shown.length} 个没列出来。先发点关键词（标题或 id 片段）缩小范围，再用 /bind。`)
+  }
+  return lines.join('\n')
+}
+
 /** A clock time a human can compare against `bridge.log` without doing arithmetic. */
 function hhmmss(ts) {
   const date = new Date(Number(ts))
@@ -683,7 +717,11 @@ class Relay {
     const dir = files().inbox
     fs.mkdirSync(dir, { recursive: true })
     const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
-    const filePath = path.join(dir, `result-${sessionId.slice(0, 8)}-${stamp}.md`)
+    // `short(sessionId)`, not `sessionId.slice(0, 8)`: every id starts with
+    // "session-", so slicing from the front named every oversized result
+    // `result-session-<stamp>.md` — same name for every session in the same
+    // second, which made the files in the inbox indistinguishable.
+    const filePath = path.join(dir, `result-${short(sessionId)}-${stamp}.md`)
     try {
       fs.writeFileSync(filePath, body, 'utf8')
       await this.limiter.take(chatId, { priority: true })
@@ -1236,10 +1274,10 @@ class Relay {
     const { sessions, match, ambiguous } = await this.sessionChoices(args)
     if (match === undefined) {
       if (ambiguous !== undefined) {
-        await this.sendNotice({ chatId: event.chatId, text: `匹配到 ${ambiguous.length} 个会话，说得更具体一点：\n${ambiguous.map((session) => `- ${session.title}（${session.sessionId.slice(0, 8)}）`).join('\n')}` })
+        await this.sendNotice({ chatId: event.chatId, text: `匹配到 ${ambiguous.length} 个会话，说得更具体一点：\n${renderChoices(ambiguous)}` })
         return
       }
-      await this.sendNotice({ chatId: event.chatId, text: `没找到这个会话。可用的有：\n${sessions.map((session) => `- ${session.title}（${session.sessionId.slice(0, 8)}）`).join('\n')}` })
+      await this.sendNotice({ chatId: event.chatId, text: `没找到这个会话。可用的有：\n${renderChoices(sessions)}` })
       return
     }
     const bindings = await this.channel.request('listBindings', {})
@@ -1280,7 +1318,7 @@ class Relay {
     }
     const { match, sessions, ambiguous } = await this.sessionChoices(args)
     if (match === undefined) {
-      await this.sendNotice({ chatId: event.chatId, text: `没找到唯一匹配的会话。\n${(ambiguous ?? sessions).map((session) => `- ${session.title}（${session.sessionId.slice(0, 8)}）`).join('\n')}` })
+      await this.sendNotice({ chatId: event.chatId, text: `没找到唯一匹配的会话。\n${renderChoices(ambiguous ?? sessions)}` })
       return
     }
     await this.channel.request('bindSession', { sessionId: match.sessionId, chatId: event.chatId, name: `DSH · ${match.title}` })
@@ -1304,7 +1342,7 @@ class Relay {
     const lines = sessions.map((session) => {
       const hit = bound.get(session.sessionId)
       const mark = hit === undefined ? '—' : (hit.state === 'closed' ? '群(已结束)' : '群')
-      return `- ${session.title}（${session.sessionId.slice(0, 8)}）· ${mark}`
+      return `- ${session.title}（${short(session)}）· ${mark}`
     })
     await this.sendNotice({ chatId: event.chatId, text: lines.length > 0 ? `会话：\n${lines.join('\n')}\n\n把某个会话绑到群：\`/bind <标题或 id 前 8 位>\`` : '没有可见的会话。' })
   }
@@ -1451,7 +1489,7 @@ class Relay {
     // only trace was one `dispatch-failed` line.
     const lines = [
       `飞书连接：${linkLine(this.feishu)}`,
-      `本群会话：${routed.unmapped === true ? '未绑定' : `${routed.sessionName}（${String(routed.sessionId).slice(0, 8)}）`}`,
+      `本群会话：${routed.unmapped === true ? '未绑定' : `${routed.sessionName}（${short(routed.sessionId)}）`}`,
       `进度卡：${card?.messageId ?? '无'}`,
       `本进程接口调用：${this.usage.calls} / 预警 ${this.config.quotaWarn}`,
       `去重表：${this.seen.size} 条 · 已丢弃过期事件 ${this.staleDropped} 条`,
@@ -1622,7 +1660,7 @@ async function main() {
 
 // Exported for tests only: importing this module must not start a bridge, so
 // main() runs only when this file is the process entry point.
-export { Relay }
+export { Relay, renderChoices, short }
 
 const isEntryPoint = process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 if (isEntryPoint) void main()
