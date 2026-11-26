@@ -27,6 +27,7 @@ import { Channel, PEER_DOWN } from './lib/channel.js'
 import { files, migrateState } from './lib/paths.js'
 import { GroupsStore, LIVE, CLOSED, DEAD } from './lib/groups.js'
 import { CardModel } from './lib/cardmodel.js'
+import { QuestionDesk, CLOSED_BY, QUESTION_TIMEOUT_MS } from './lib/questiondesk.js'
 import { appendEntry, describeEntry, makeEntry, retryVerdict, toList, DELIVERED, FAILED, UNCERTAIN } from './lib/deliverylog.js'
 import { ABSENT, CORRUPT, OK, RECOVERED, readState, writeState } from './lib/jsonstore.js'
 import { buildAllowedRoots, buildDeniedRoots, checkSendable, denialMessage } from './lib/fileguard.js'
@@ -78,6 +79,46 @@ const INDICATOR_HEADERS = {
  * bytes, and "is the route even registered?" becomes unanswerable from outside.
  */
 const INDICATOR_MARKER = { 'x-dsh-feishu-route': 'bound' }
+
+/**
+ * The question panel's two routes (0.4.1).
+ *
+ * Same reasoning as the indicator: a named route answers before the carrier's host
+ * and origin checks, so each one asks `connection.requestRejection` itself. The
+ * marker header goes on every answer for the same reason — a bare 403 cannot say
+ * whether this route or the SPA fallback produced it.
+ *
+ * Two exact paths rather than one with a `:rid` segment: `webServer.register` takes
+ * `kind: 'exact'` here, so the rid travels in the body instead of the path.
+ */
+const QUESTION_PATH = '/feishu-bridge/question'
+const QUESTION_ANSWER_PATH = `${QUESTION_PATH}/answer`
+const QUESTION_MARKER = { 'x-dsh-feishu-route': 'question' }
+
+/** Handed to the question race when the desk's own timer closed the entry. */
+const QUESTION_TIMED_OUT = Object.freeze({ questionTimedOut: true })
+
+/**
+ * Shape one answer for the host: `{ id, selected[], custom? }`.
+ *
+ * The wire format is `selected` (see `lib/commands.js`), while the card buttons
+ * carry `sel` inside their callback value — the difference lives in the relay, not
+ * here. A panel that sends something unusable is dropped rather than forwarded.
+ * @param {unknown[]} answers
+ */
+function normalizeAnswers(answers) {
+  const out = []
+  for (const item of Array.isArray(answers) ? answers : []) {
+    if (item === null || typeof item !== 'object') continue
+    const id = typeof item.id === 'string' ? item.id : undefined
+    if (id === undefined || id === '') continue
+    const selected = Array.isArray(item.selected) ? item.selected.filter((value) => typeof value === 'string') : []
+    const answer = { id, selected }
+    if (typeof item.custom === 'string' && item.custom !== '') answer.custom = item.custom
+    out.push(answer)
+  }
+  return out
+}
 
 /**
  * The first characters of every message this bridge delivers.
@@ -180,6 +221,14 @@ class Bridge {
     this.injected = new Map()
     this.pending = new Map()
     this.seq = 0
+    /**
+     * The one authority over "is this question still open, and who answered it".
+     *
+     * `pending` holds the host promise, this holds the two-surface state. Both the
+     * Feishu card and the desktop panel go through the desk, so an answer can only
+     * be produced once; see `lib/questiondesk.js`.
+     */
+    this.desk = new QuestionDesk()
     this.child = undefined
     this.channel = undefined
     this.restarts = 0
@@ -292,6 +341,80 @@ class Bridge {
       // the seat. The badge is then served by whoever got there first.
       log('indicator-route-failed', { path: INDICATOR_PATH, detail: String(error && error.message) })
       return undefined
+    }
+  }
+
+  /**
+   * The question panel's Fetch handler: one resource behind two exact routes.
+   *
+   *   GET  /feishu-bridge/question?sessionId=…  → the open question, or 404
+   *   POST /feishu-bridge/question/answer       → { rid, answers } → 200 | 409
+   *
+   * A 404 is the panel's authoritative "nothing to draw": the question was answered
+   * on the phone, timed out, or the session ended. Every answer carries the marker
+   * header, refusals included, so an operator can tell this route's 403 from the SPA
+   * fallback's.
+   */
+  questionResource() {
+    const refuse = (status) => new Response(null, {
+      status,
+      headers: { 'cache-control': 'no-store', ...QUESTION_MARKER },
+    })
+    const json = (status, payload) => new Response(JSON.stringify(payload), {
+      status,
+      headers: { ...INDICATOR_HEADERS, ...QUESTION_MARKER },
+    })
+    return async (request) => {
+      const rejection = this.connectionRejection(request)
+      // Fails closed: no verdict, no answer. This route hands out question text and
+      // accepts answers, so an unauthenticated caller gets nothing at all.
+      if (rejection !== undefined) return refuse(rejection)
+      const url = new URL(request.url, 'http://dsh.invalid')
+      if (url.pathname === QUESTION_ANSWER_PATH) {
+        if (request.method !== 'POST') return refuse(405)
+        let body
+        try {
+          body = await request.json()
+        } catch {
+          return refuse(400)
+        }
+        const rid = typeof body?.rid === 'string' ? body.rid : ''
+        if (rid === '') return refuse(400)
+        const result = this.settleQuestionFromPanel(rid, normalizeAnswers(body?.answers))
+        if (result.ok === true) return json(200, { ok: true })
+        return json(409, { ok: false, code: result.code, by: result.by })
+      }
+      if (request.method !== 'GET') return refuse(405)
+      const sessionId = url.searchParams.get('sessionId') ?? ''
+      const open = sessionId === '' ? undefined : this.desk.findForSession(sessionId)
+      if (open === undefined) return refuse(404)
+      return json(200, open)
+    }
+  }
+
+  /** Register both question routes; a headless carrier simply has none. */
+  registerQuestionRoute() {
+    const webServer = this.ctx.get?.('webServer')
+    if (webServer === undefined || typeof webServer.register !== 'function') {
+      log('question-route-skipped', { reason: 'no-web-server' })
+      return undefined
+    }
+    const resource = this.questionResource()
+    const disposers = []
+    for (const routePath of [QUESTION_PATH, QUESTION_ANSWER_PATH]) {
+      try {
+        disposers.push(webServer.register({ kind: 'exact', path: routePath, resource }))
+        log('question-route-registered', { path: routePath })
+      } catch (error) {
+        // A duplicate (kind, path) means another copy of this plugin owns it; the
+        // question still reaches the phone, it just has no desktop panel.
+        log('question-route-failed', { path: routePath, detail: String(error && error.message) })
+      }
+    }
+    return () => {
+      for (const dispose of disposers) {
+        try { dispose() } catch { /* the carrier is going away anyway */ }
+      }
     }
   }
 
@@ -515,15 +638,39 @@ class Bridge {
     }
 
     const rid = `q${++this.seq}`
-    const answered = new Promise((resolve) => {
-      this.pending.set(rid, { resolve, questions: request.questions ?? [], sessionId })
-    })
+    const questions = request.questions ?? []
+    let settle
+    const answered = new Promise((resolve) => { settle = resolve })
+    this.pending.set(rid, { resolve: settle, questions, sessionId })
     const down = new Promise((resolve) => {
       this.channel.onDown(() => resolve(PEER_DOWN))
     })
+    // From here on the question has TWO surfaces: the card the relay draws, and the
+    // dock panel that asks the desk over the host route. Neither one decides for
+    // itself whether the question is still open — the desk is the only judge.
+    this.desk.open({
+      rid,
+      sessionId,
+      questions,
+      onTimeout: () => {
+        // Close the surfaces first, settle the host second. The other order leaves
+        // a card on screen for a question that has already moved on.
+        if (!this.pending.has(rid)) return
+        this.pending.delete(rid)
+        // "handed-back", not "timeout": the host re-draws the question on the
+        // desktop, so the card must not claim the question is over. A sentence
+        // that describes a state which does not exist is worse than a long one.
+        this.channel?.notify('question/closed', { rid, reason: 'handed-back' })
+        this.writePending()
+        settle(QUESTION_TIMED_OUT)
+      },
+    })
     request.signal?.addEventListener('abort', () => {
+      if (!this.pending.has(rid)) return
+      this.desk.cancel(rid, CLOSED_BY.aborted)
       this.pending.delete(rid)
       this.channel?.notify('question/closed', { rid, reason: 'aborted' })
+      this.writePending()
     }, { once: true })
 
     this.writePending()
@@ -532,13 +679,24 @@ class Bridge {
       sessionId,
       chatId: binding.chatId,
       sessionName: binding.name ?? sessionId,
-      questions: request.questions ?? [],
+      questions,
     })
-    log('question-claimed', { rid, sessionId, count: (request.questions ?? []).length })
+    log('question-claimed', { rid, sessionId, count: questions.length })
 
     const outcome = await Promise.race([answered, down])
+    // Whatever ended it, no desk entry may outlive its question: an entry that
+    // stays open is a panel nobody can close. Already-closed entries are a no-op.
+    this.desk.cancel(rid, CLOSED_BY.aborted)
     this.pending.delete(rid)
     this.writePending()
+    if (outcome === QUESTION_TIMED_OUT) {
+      // The host has no "cancelled" answer for a question: an answer is a list of
+      // selections, and cancellation is expressed by aborting the caller's signal,
+      // which this side does not own. So both surfaces close and the question goes
+      // back to the owner rather than fabricating a choice nobody made.
+      log('question-handed-back', { rid, reason: 'timeout' })
+      return next()
+    }
     if (outcome === PEER_DOWN) {
       // No timeout path exists in `legacy` mode, and inventing an answer would
       // push the model down a branch the user never chose. Hand the question back.
@@ -1018,9 +1176,39 @@ class Bridge {
   answerQuestion(rid, answers) {
     const entry = this.pending.get(rid)
     if (entry === undefined) return { ok: false, error: 'unknown-rid' }
+    // The desk decides — for every question this plugin opened, which is all of
+    // them in production. A rid that only ever lived in `pending` (an older path,
+    // or a test) settles the way it always did. Reporting success for a *closed*
+    // question would let two answers reach the model.
+    if (this.desk.get(rid) !== undefined) {
+      const verdict = this.desk.resolve(rid, answers, CLOSED_BY.feishu)
+      if (verdict.ok !== true) return { ok: false, error: 'closed' }
+    }
     this.pending.delete(rid)
     entry.resolve({ answers })
-    log('question-answered', { rid })
+    log('question-answered', { rid, by: CLOSED_BY.feishu })
+    this.writePending()
+    return { ok: true }
+  }
+
+  /**
+   * The desktop panel answered.
+   *
+   * The card is told before the host settles, so the phone never shows a question
+   * that the desktop already answered. Losing the race (the phone got there first,
+   * or the wait ran out) is reported rather than swallowed: the panel shows which
+   * surface won and then unmounts.
+   * @returns {{ok: true} | {ok: false, code: string, by: string}}
+   */
+  settleQuestionFromPanel(rid, answers) {
+    const verdict = this.desk.resolve(rid, answers, CLOSED_BY.desktop)
+    if (verdict.ok !== true) return { ok: false, code: 'closed', by: verdict.by }
+    const entry = this.pending.get(rid)
+    if (entry === undefined) return { ok: false, code: 'closed', by: 'unknown' }
+    this.pending.delete(rid)
+    this.channel?.notify('question/closed', { rid, reason: 'desktop' })
+    entry.resolve({ answers })
+    log('question-answered', { rid, by: CLOSED_BY.desktop })
     this.writePending()
     return { ok: true }
   }
@@ -1250,10 +1438,18 @@ export function apply(ctx) {
   // Registered here rather than in start(): the badge is about the binding table,
   // which exists even while the relay is restarting or an instance lock is busy.
   const disposeIndicator = bridge.registerIndicatorRoute()
+  const disposeQuestionRoute = bridge.registerQuestionRoute()
   void bridge.start().catch((error) => log('start-failed', { detail: String(error && error.stack) }))
   ctx.effect(() => () => {
     log('plugin-disposing')
+    // No question may outlive the plugin: an entry that stays open is a panel
+    // nobody can close, and on the next load nobody knows it was there.
+    const orphans = bridge.desk.closeAll(CLOSED_BY.disposed)
+    for (const orphan of orphans) log('question-orphaned', { rid: orphan.rid, reason: CLOSED_BY.disposed })
     bridge.stop()
+    if (typeof disposeQuestionRoute === 'function') {
+      try { disposeQuestionRoute() } catch { /* the carrier is going away anyway */ }
+    }
     if (typeof disposeIndicator === 'function') {
       try { disposeIndicator() } catch { /* the carrier is going away anyway */ }
     }
@@ -1261,4 +1457,4 @@ export function apply(ctx) {
 }
 
 /** Internals exposed for tests only: no production path imports this. */
-export const __test = { Bridge, codeOf, lockName, AGENT_ERROR_TEXT, bridgeVersion, bridgeIdentity, greetingText, migrateState, INDICATOR_PATH }
+export const __test = { Bridge, codeOf, lockName, AGENT_ERROR_TEXT, bridgeVersion, bridgeIdentity, greetingText, migrateState, INDICATOR_PATH, QUESTION_PATH, QUESTION_ANSWER_PATH, QUESTION_TIMEOUT_MS, normalizeAnswers }

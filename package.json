@@ -1,6 +1,6 @@
 {
   "name": "dsh-feishu",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Drive DeepSeek Harness from Feishu (Lark): one chat per session, a progress card that updates in place, a question menu on your phone, full results in the chat, and a badge on the sidebar row of every session a chat can reach.",
   "keywords": [
     "dsh",
@@ -49,7 +49,7 @@
     "@deepseek-ai/schemastery": ">=3.19.0"
   },
   "scripts": {
-    "test": "node --test test/lib.test.mjs test/cards.test.mjs test/fileguard.test.mjs test/receipt.test.mjs test/deliverylog.test.mjs test/feishu.test.mjs test/relay.test.mjs test/plugin.test.mjs test/indicator.test.mjs test/defaults.test.mjs",
+    "test": "node --test test/lib.test.mjs test/cards.test.mjs test/fileguard.test.mjs test/receipt.test.mjs test/deliverylog.test.mjs test/feishu.test.mjs test/relay.test.mjs test/plugin.test.mjs test/indicator.test.mjs test/questiondesk.test.mjs test/questionpanel.test.mjs test/defaults.test.mjs",
     "smoke": "node test/smoke.mjs"
   },
   "dependencies": {

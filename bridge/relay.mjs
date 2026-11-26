@@ -904,17 +904,29 @@ class Relay {
     log('question-opened', { rid, sessionId, questions: questions.length, messageId: sent.messageId })
   }
 
+  /**
+   * Close a question card, saying how it ended.
+   *
+   * Four endings, four sentences, because the user's next move differs: answered
+   * here (nothing to do), answered in the desktop panel (the card is stale — this
+   * is the line that stops a phone user believing the question is still open),
+   * waited too long (handed BACK, not cancelled — the host re-draws it on the
+   * desktop, so saying "cancelled" would describe a state that does not exist),
+   * or the question went away.
+   */
   async closeQuestion({ rid, reason }) {
     const pending = this.questions.get(rid)
     if (pending === undefined) return
     this.questions.delete(rid)
+    const body = {
+      answered: '已按你的回答继续。',
+      desktop: '已在电脑上回答。',
+      'handed-back': '等太久，已交回电脑（那边还能回答）。',
+    }[reason] ?? '这个问题已失效（桥或 DSH 重启过），需要时请让会话重新提问。'
     try {
-      await this.feishu.patchCard(pending.messageId, noticeCard({
-        title: '问题已关闭',
-        body: reason === 'answered' ? '已按你的回答继续。' : '这个问题已失效（桥或 DSH 重启过），需要时请让会话重新提问。',
-        state: 'idle',
-      }))
+      await this.feishu.patchCard(pending.messageId, noticeCard({ title: '问题已关闭', body, state: 'idle' }))
       this.count('patchCard')
+      log('question-closed', { rid, reason })
     } catch (error) {
       log('question-close-patch-failed', { rid, detail: String(error && error.message) })
     }

@@ -244,6 +244,32 @@ test('result: a later card failing says so instead of repeating the answer', asy
   assert.match(feishu.texts[0].text, /第 2 段/)
 })
 
+// --- question cards: every ending says what actually happened -----------------
+
+test('question: a timed-out card says it went back to the desktop, never "cancelled"', async () => {
+  const { relay, feishu } = makeRelay()
+  await relay.openQuestion({
+    rid: 'q1', sessionId: 's1', chatId: 'oc_1', sessionName: '统筹',
+    questions: [{ id: 'q', question: '走哪条路？', options: [{ label: 'A' }] }],
+  })
+  await relay.closeQuestion({ rid: 'q1', reason: 'handed-back' })
+  const patch = feishu.patches.at(-1)
+  const body = JSON.stringify(patch.card)
+  // The host re-draws the question on the desktop, so the question is NOT over.
+  assert.match(body, /已交回电脑/)
+  assert.doesNotMatch(body, /取消/, 'a sentence must not describe a state that does not exist')
+})
+
+test('question: an answer from the desktop is what the card says', async () => {
+  const { relay, feishu } = makeRelay()
+  await relay.openQuestion({
+    rid: 'q2', sessionId: 's1', chatId: 'oc_1', sessionName: '统筹',
+    questions: [{ id: 'q', question: '走哪条路？', options: [{ label: 'A' }] }],
+  })
+  await relay.closeQuestion({ rid: 'q2', reason: 'desktop' })
+  assert.match(JSON.stringify(feishu.patches.at(-1).card), /已在电脑上回答/)
+})
+
 // --- 0.1.6: attachments --------------------------------------------------------
 
 test('attachments: an inbound image is downloaded by the bridge, not the host', async () => {

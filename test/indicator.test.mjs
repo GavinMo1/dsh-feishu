@@ -293,17 +293,26 @@ test('indicator: apply registers one seat in the row-trailing list, and survives
     },
   }
   client.apply(ctx)
-  assert.deepEqual(injected, ['sidebar.session.row.trailing'])
-  assert.equal(registered.length, 1)
-  assert.equal(registered[0].options.name, 'sidebar.session.row.trailing')
-  assert.equal(registered[0].options.id, 'dsh-feishu-bound')
-  assert.equal(typeof registered[0].options.order, 'number')
-  assert.equal(registered[0].component, client.__test.FeishuBadge)
-  // The poll lives in an effect, so disposal is the framework's job, not a stray timer.
-  assert.equal(effects.length, 1)
-  const dispose = effects[0].fn()
-  assert.equal(typeof dispose, 'function')
-  dispose()
+  // 0.4.1 adds a second seat: the question panel in the composer dock. The badge
+  // is still exactly one registration in the row-trailing list.
+  assert.deepEqual(injected, ['sidebar.session.row.trailing', 'conversation.composer.dock'])
+  assert.equal(registered.length, 2)
+  const badge = registered.find((item) => item.options.name === 'sidebar.session.row.trailing')
+  assert.equal(badge.options.id, 'dsh-feishu-bound')
+  assert.equal(typeof badge.options.order, 'number')
+  assert.equal(badge.component, client.__test.FeishuBadge)
+  const dock = registered.find((item) => item.options.name === 'conversation.composer.dock')
+  assert.equal(dock.options.id, 'dsh-feishu-question')
+  assert.equal(dock.component, client.__test.QuestionDock)
+  // The polls and the panel styles live in effects, so disposal is the framework's
+  // job, not a stray timer or a <style> left in <head>. Start each one, then stop
+  // it: a started poll that is never disposed keeps the test process alive.
+  assert.equal(effects.length, 2)
+  for (const effect of effects) {
+    const dispose = effect.fn()
+    assert.equal(typeof dispose, 'function', `${String(effect.label)} must return a disposer`)
+    dispose()
+  }
 
   // A page without the slot registry: warn once, register nothing, throw nothing.
   const originalWarn = console.warn
