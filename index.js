@@ -1149,8 +1149,24 @@ class Bridge {
       log('archived-unavailable', { detail: String(error && error.message) })
     }
     const hidden = new Set(archived.map((id) => String(id)))
+    // Subagent sessions were the bigger half of the pollution: on the machine this
+    // was written on the large majority of durable sessions carry
+    // `origin: 'subagent'`, and `/bind` was offering every one of them. The
+    // desktop sidebar folds them onto the
+    // parent row instead of listing them (`dsh-client-ui-workspace/src/client/tree.ts`,
+    // `sessionVisible`: `origin === 'subagent'` → not a row).
+    // BOTH criteria are checked, deliberately: `listFields()` in
+    // `dsh-api-session-controller/src/list.ts` spreads `parentSessionId` and
+    // `origin` independently, from two different header fields, so a host version
+    // that projects only one of them would let 400 rows back into `/bind` —
+    // whichever one is missing. Checking both is version-proof.
+    // The price, stated so nobody rediscovers it the hard way: a forked ordinary
+    // session also carries `parentSession` (host `dsh-session/src/types.ts`:
+    // "Presence alone does not classify a Session as a subagent"), so forks are
+    // hidden here too, while the sidebar still shows them.
+    const isSubagent = (item) => item.origin === 'subagent' || item.parentSessionId !== undefined
     const sessions = items
-      .filter((item) => hidden.has(String(item.sessionId)) === false)
+      .filter((item) => hidden.has(String(item.sessionId)) === false && isSubagent(item) === false)
       .map((item) => {
         let title
         const live = this.ctx.sessions.get?.(item.sessionId)

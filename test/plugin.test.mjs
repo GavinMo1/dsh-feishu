@@ -240,6 +240,61 @@ test('listSessions: a broken archive list never takes /bind down with it', async
   assert.equal(sessions.length, 1, 'the session list survives a registry that is not started')
 })
 
+test('listSessions: a subagent child is not offered, and its parent still is', async () => {
+  // 418 of 481 durable sessions on the machine this was written on are subagent
+  // children; `/bind` without the filter listed all of them.
+  const ctx = fakeCtx({
+    sessions: [
+      { sessionId: 'session-aaaa1111-parent', cwd: 'D:\\work\\alpha', running: true },
+      { sessionId: 'session-bbbb2222-child', cwd: 'D:\\work\\alpha', running: false, origin: 'subagent', parentSessionId: 'session-aaaa1111-parent' },
+    ],
+  })
+  const bridge = makeBridge(ctx)
+  const { sessions } = await bridge.listSessions()
+  assert.deepEqual(sessions.map((session) => session.sessionId), ['session-aaaa1111-parent'])
+})
+
+test('listSessions: a row carrying only parentSessionId is filtered, and so is one carrying only origin', async () => {
+  // The two criteria come from two independent header fields (`listFields()` in
+  // `dsh-api-session-controller/src/list.ts`), so a host that projects only one of
+  // them must not be able to reintroduce subagent rows. Both cases are covered
+  // here because each fails on a different host version.
+  const ctx = fakeCtx({
+    sessions: [
+      { sessionId: 'session-cccc3333-parent', cwd: 'D:\\work\\alpha', running: false },
+      // `parentSessionId` only: no `origin` at all.
+      { sessionId: 'session-dddd4444-parentonly', cwd: 'D:\\work\\alpha', parentSessionId: 'session-cccc3333-parent' },
+      // `origin` only: no `parentSessionId`.
+      { sessionId: 'session-eeee5555-originonly', cwd: 'D:\\work\\alpha', origin: 'subagent' },
+      { sessionId: 'session-ffff6666-sibling', cwd: 'D:\\work\\beta', running: false },
+    ],
+  })
+  const bridge = makeBridge(ctx)
+  const { sessions } = await bridge.listSessions()
+  assert.deepEqual(
+    sessions.map((session) => session.sessionId),
+    ['session-cccc3333-parent', 'session-ffff6666-sibling'],
+  )
+})
+
+test('listSessions: archived and subagent filtering stack instead of cancelling out', async () => {
+  // Two independent filters on the same pass: an archived session must stay
+  // hidden whatever its parentage, a live subagent must stay hidden whatever its
+  // archive state, and the one clean row must survive both.
+  const ctx = fakeCtx({
+    sessions: [
+      { sessionId: 'session-1111aaaa-archived-parent', cwd: 'D:\\work\\alpha' },
+      { sessionId: 'session-2222bbbb-archived-child', cwd: 'D:\\work\\alpha', origin: 'subagent', parentSessionId: 'session-1111aaaa-archived-parent' },
+      { sessionId: 'session-3333cccc-live-child', cwd: 'D:\\work\\beta', origin: 'subagent', parentSessionId: 'session-4444dddd-live-parent' },
+      { sessionId: 'session-4444dddd-live-parent', cwd: 'D:\\work\\beta' },
+    ],
+  })
+  ctx.archivedSessionIds = ['session-1111aaaa-archived-parent', 'session-5555eeee-archived-clean']
+  const bridge = makeBridge(ctx)
+  const { sessions } = await bridge.listSessions()
+  assert.deepEqual(sessions.map((session) => session.sessionId), ['session-4444dddd-live-parent'])
+})
+
 test('listSessions: shortId skips the "session-" prefix every id shares', async () => {
   const ctx = fakeCtx({ sessions: [{ sessionId: 'session-6e7ce218-9f0a-4c33-8a11-0d2b1e5f7c90', cwd: 'D:\\work\\alpha' }] })
   const bridge = makeBridge(ctx)
