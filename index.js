@@ -72,6 +72,14 @@ const INDICATOR_HEADERS = {
 }
 
 /**
+ * Present on every answer this route gives, refusals included.
+ *
+ * Without it a 403 from this route and a 403 from the SPA fallback are the same
+ * bytes, and "is the route even registered?" becomes unanswerable from outside.
+ */
+const INDICATOR_MARKER = { 'x-dsh-feishu-route': 'bound' }
+
+/**
  * The first characters of every message this bridge delivers.
  *
  * It is added by the Host half after the user's text and before the model sees it,
@@ -252,8 +260,13 @@ class Bridge {
       const rejection = this.connectionRejection(request)
       // Empty body on a refusal: the status is the whole answer, and the shape of
       // a session id is not something an unauthorized caller gets to learn.
-      if (rejection !== undefined) return new Response(null, { status: rejection, headers: { 'cache-control': 'no-store' } })
-      return new Response(JSON.stringify(this.indicatorPayload()), { headers: INDICATOR_HEADERS })
+      // The marker header on both answers is how an operator tells "my route said
+      // 403" from "no route matched and the SPA fallback said 403" — the status
+      // code alone cannot tell those two apart.
+      if (rejection !== undefined) {
+        return new Response(null, { status: rejection, headers: { 'cache-control': 'no-store', ...INDICATOR_MARKER } })
+      }
+      return new Response(JSON.stringify(this.indicatorPayload()), { headers: { ...INDICATOR_HEADERS, ...INDICATOR_MARKER } })
     }
   }
 

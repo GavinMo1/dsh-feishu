@@ -281,6 +281,8 @@ node test/smoke.mjs        (FEISHU_BRIDGE_STATE=<temp>)
 
 **没做到的**：`client.js` 属于**浏览器构建产物**，DSH 的 boot manifest 只在启动时收集一次，所以**徽标要等一次 DSH 重启才会出现**；本轮只能保证 `compat-check` 对 slot 与两个 API 的断言、单测、以及路由本身。
 
+**路由的「验到哪一步」**（写清楚，别让下一个人以为验到底了）：`set_plugin` 开关后 `bridge.log` 有 `indicator-route-registered path:"/dsh-feishu/bound"`，`announced chats:1 version:"0.4.0"`，`ready credential:"verified"`——即 `register()` 没抛、插件在跑。**未鉴权的 `curl` 拿不到证据**：这里所有路径（`/`、随便一个不存在的路径、这条路由）都回同一个 `403 + cache-control: no-store`，因为未鉴权的请求在**路由之前**就被 Connection 统一拒了，所以状态码分不出「我的路由说的」和「SPA fallback 说的」。为此路由在**成功与拒绝两种响应上都加了 `x-dsh-feishu-route: bound`**；实测裸 curl 里**没有**这个头 = 它确实停在 Connection 那一层，没有被我的 handler 应答（这是预期行为，不是故障）。**要真正验到「带凭据能拿到 `{"v":1,…}`」需要用浏览器打开那个路径**，这一步我没做。
+
 ### 四、macOS 路径
 
 `lib/paths.js` 改成三分支：Windows → `%LOCALAPPDATA%`；macOS（`process.platform === 'darwin'`）→ `~/Library/Application Support/dsh-feishu`；其余 → `$XDG_STATE_HOME` 或 `~/.local/state`。**macOS 不认 XDG**，所以那一支不读它。

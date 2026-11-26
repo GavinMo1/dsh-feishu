@@ -31,12 +31,13 @@
 3. **投递真的通**：群里发一句普通文字。**该看到**三件事：自己那条消息被贴上 `Typing` → 变 `CheckMark`（或失败变 `CrossMark` + 一句原因）；进度卡出现并**原地刷新**（不是每条新消息）；回合结束后回答以卡片形式回来。
 4. **失败路径能出声**：把某个群 `/unbind` 后再发一句 → 必须收到 `CrossMark` + 「这个群还没接到 DSH 会话」。**收不到就是回执链路断了**，别继续验别的。
 5. **单测与哨兵**：`node --test test/*.test.mjs` 全绿；`node scripts/compat-check.mjs`（monorepo 根）**73 PASS / 0 FAIL / 0 STALE**。STALE 不是 DSH 变了，是这张表的 `sites` 过期了。
-6. **侧栏徽标（0.4.0 起）**：绑定的会话在侧栏行尾该有一个青色 `IM` 徽标。没有先看 `bridge.log` 有没有 `indicator-route-registered`；然后 `curl http://127.0.0.1:<GUI 端口>/dsh-feishu/bound`——**用浏览器打开**（裸 curl 没有 cookie，应该得到 403，那是正确行为，不是坏的）。
+6. **侧栏徽标（0.4.0 起）**：绑定的会话在侧栏行尾该有一个青色 `IM` 徽标。没有先看 `bridge.log` 有没有 `indicator-route-registered`；然后**用浏览器**打开 `http://127.0.0.1:<GUI 端口>/dsh-feishu/bound`（页面里自带凭据），该看到 `{"v":1,...}`。**裸 curl 一定是 403，而且那个 403 证明不了任何事**——见第 4 节第一行。
 
 ## 4. 误诊手册（每条都真机撞过）
 
 | 你看到的 | 真因 | 怎么办 |
 |---|---|---|
+| `curl /dsh-feishu/bound` 回 403，你据此判断「路由没挂上」 | **未鉴权的请求在路由之前就被 Connection 统一拒了**：`/`、任意不存在的路径、这条路由，三者回的都是同一个 `403 + cache-control: no-store`。状态码分不出「我的路由说的」和「SPA fallback 说的」 | 看响应头有没有 **`x-dsh-feishu-route: bound`**（拒绝与成功都带），或者直接用浏览器打开。**没有这个头 = 请求根本没到这条路由**，与插件是否加载无关 |
 | `[image 下载失败：unsupported-method…]` | **NDJSON 通道的错**：relay 向宿主请求了一个 `handlers()` 里没有的方法。**跟飞书权限无关** | 查 `index.js` 的 `handlers()` 有没有那个方法；缺就补，或者把活挪到桥这一侧（下载就是这么修的） |
 | `The "data" argument … Received an instance of IncomingMessage` | 把 **HTTP 响应对象**当字节了。`getReadableStream()` 回的是流 | 先抽干成 Buffer 再落盘（`resourceBuffer()`），别直接 `writeFileSync` |
 | 群里出现字面 `**粗体**` | 飞书 2.0 markdown 对 `**` 与文本的**空格规则**很挑 | 粗体两侧外侧补空格（`lib/cards.js` 的 `tidyMd`/`mendEmphasis`），别在卡外再拼字符串 |
