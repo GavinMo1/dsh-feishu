@@ -91,6 +91,8 @@
 
 **别做的三件事**：别为了变绿放宽断言；别手改 `%LOCALAPPDATA%\dsh-feishu` 里的状态；别把 `--feishu=mock` 以外的假客户端路径带上生产（`FEISHU_BRIDGE_FEISHU_MODE` 只给测试）。
 
+**新写的测试别直接 `fs.mkdtempSync(path.join(os.tmpdir(), …))`**：用 `test/tmp.mjs` 的 `mkdtemp(prefix)`，它在进程退出时自己删。不然一轮 `npm test` 会在 `%TEMP%` 里留下上百个 `feishu*` 目录（2026-11-26 手工清了 1065 个）。临时文件同理 —— 放进 `mkdtemp()` 给的目录里，别裸写 `os.tmpdir()`。`test/smoke.mjs` 用固定名 `feishu-smoke`，它自己删；但调用方用 `FEISHU_BRIDGE_STATE` 指定了目录时**不删**（那是你的，不是它的）。
+
 ## 6. 危险操作边界
 
 这些是「做了会出事、而且事后很难查」的操作。左边是动作，右边是**为什么**——不是纪律宣示。

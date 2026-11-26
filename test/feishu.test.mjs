@@ -7,7 +7,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
+import { mkdtemp } from './tmp.mjs'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 
@@ -209,7 +209,7 @@ test('reactions: a misspelled emoji is refused before the request goes out', asy
 })
 
 test('reactions: the mock client records add and remove', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-mock-'))
+  const dir = mkdtemp('feishu-mock-')
   const client = createFeishu({ mode: 'mock', mockDir: dir })
   const { reactionId } = await client.react('om_9', 'CheckMark')
   assert.equal(client.dump().reactions.length, 1)
@@ -261,7 +261,7 @@ test('download: the real client returns a STREAM, never a Buffer in a stream-sha
 })
 
 test('download: the mock client returns a stream too, so this path is testable', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-mock-'))
+  const dir = mkdtemp('feishu-mock-')
   const client = createFeishu({ mode: 'mock', mockDir: dir })
   const result = await client.downloadResource({ messageId: 'om_9', fileKey: 'fk', type: 'image', name: 'a.png' })
   assert.equal(typeof result.stream.pipe, 'function')
@@ -277,7 +277,7 @@ test('rename: the real client sends only the new name', async () => {
 })
 
 test('rename: the mock client renames its own chat and refuses an unknown one', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-mock-'))
+  const dir = mkdtemp('feishu-mock-')
   const client = createFeishu({ mode: 'mock', mockDir: dir })
   const chat = await client.createChat({ name: 'DSH · 统筹', ownerOpenId: 'ou_1' })
   assert.deepEqual(await client.updateChat(chat.chatId, { name: '改名了' }), { ok: true })

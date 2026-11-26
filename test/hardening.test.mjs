@@ -8,10 +8,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
+import { mkdtemp } from './tmp.mjs'
 import path from 'node:path'
 
-process.env.FEISHU_BRIDGE_STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-hardening-'))
+process.env.FEISHU_BRIDGE_STATE = mkdtemp('feishu-hardening-')
 
 const { appendLog, acquireInstanceLock, tightenConfigMode, lockEndpoint } = await import('../index.js')
 
@@ -40,7 +40,7 @@ test('CASE link: connected means the last thing heard was a connect', async () =
 /** A5: the file holds app_secret in clear text and nobody ever tightened it. */
 test('CASE config: a world-readable config.json is tightened, and stays that way', async () => {
   console.log('CASE config: a world-readable config.json is tightened, and stays that way')
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-config-'))
+  const root = mkdtemp('feishu-config-')
   const file = path.join(root, 'config.json')
   fs.writeFileSync(file, '{"app_secret":"x"}')
   if (process.platform === 'win32') {
@@ -68,7 +68,7 @@ test('CASE allowlist: the refusal points at the log line that has the answer', a
 /** A6: the unix branch had zero coverage. Both halves of it are exercised here. */
 test('CASE lock: a second instance on the same socket is refused', { skip: process.platform === 'win32' ? 'unix sockets are POSIX-only; the named-pipe half runs below' : false }, async () => {
   console.log('CASE lock: a second instance on the same socket is refused')
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-lock-'))
+  const root = mkdtemp('feishu-lock-')
   const first = await acquireInstanceLock('probe', root, { platform: 'linux' })
   assert.equal(first.ok, true, 'the first instance takes the lock')
   assert.equal(fs.existsSync(path.join(root, 'probe.sock')), true, 'and it is a socket in the state directory, not a pipe')
@@ -82,7 +82,7 @@ test('CASE lock: a second instance on the same socket is refused', { skip: proce
 
 test('CASE lock: a socket file left by a dead process is taken over', { skip: process.platform === 'win32' ? 'unix sockets are POSIX-only' : false }, async () => {
   console.log('CASE lock: a socket file left by a dead process is taken over')
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-lock-stale-'))
+  const root = mkdtemp('feishu-lock-stale-')
   const socketPath = path.join(root, 'probe.sock')
   // A plain file is exactly what a crashed process leaves behind: `listen` says
   // EADDRINUSE, and only a refused connect proves nobody is behind it.
@@ -106,7 +106,7 @@ test('CASE lock: the platform decides the endpoint, and that choice is a value',
 /** Item 6: the log records open_id and chat_id, and only ever grew. */
 test('CASE log: bridge.log rolls over at 2 MB and keeps one generation', async () => {
   console.log('CASE log: bridge.log rolls over at 2 MB and keeps one generation')
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-log-'))
+  const root = mkdtemp('feishu-log-')
   const file = path.join(root, 'bridge.log')
   fs.writeFileSync(file, '')
   assert.equal(appendLog(file, 'small line\n'), false, 'under the ceiling: nothing rotates')

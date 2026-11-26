@@ -8,10 +8,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
+import { mkdtemp } from './tmp.mjs'
 import path from 'node:path'
 
-process.env.FEISHU_BRIDGE_STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-indicator-'))
+process.env.FEISHU_BRIDGE_STATE = mkdtemp('feishu-indicator-')
 
 const { __test } = await import('../index.js')
 const { Bridge, INDICATOR_PATH } = __test
@@ -30,7 +30,7 @@ function hostCtx({ webServer, connection } = {}) {
 }
 
 function makeBridge(ctx) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-indicator-case-'))
+  const root = mkdtemp('feishu-indicator-case-')
   process.env.FEISHU_BRIDGE_STATE = root
   const bridge = new Bridge(ctx, { app_id: 'cli_test', app_secret: 'x', allowed_open_ids: ['ou_owner'] }, path.join(root, 'config.json'))
   bridge.groups.load()

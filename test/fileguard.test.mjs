@@ -3,13 +3,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
+import { mkdtemp } from './tmp.mjs'
 import path from 'node:path'
 
 import { checkSendable, buildAllowedRoots, buildDeniedRoots, isDeniedFileName, isInside, denialMessage } from '../lib/fileguard.js'
 
 function workspace() {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-guard-'))
+  const base = mkdtemp('feishu-guard-')
   const work = path.join(base, 'work')
   const secret = path.join(base, 'home')
   fs.mkdirSync(work, { recursive: true })

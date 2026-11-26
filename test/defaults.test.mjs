@@ -4,7 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
+import { mkdtemp } from './tmp.mjs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -13,7 +13,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 const RELAY = path.join(HERE, '..', 'bridge', 'relay.mjs')
 
 function scratch() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-default-'))
+  const dir = mkdtemp('feishu-default-')
   fs.writeFileSync(path.join(dir, 'config.json'), `${JSON.stringify({
     app_id: 'cli_test', app_secret: 'secret-test', allowed_open_ids: ['ou_owner'], owner_open_id: 'ou_owner',
   })}\n`, 'utf8')
@@ -67,7 +67,7 @@ test('the mock client announces itself loudly when it is selected', async () => 
 })
 
 test('a missing config is fatal and does not retry', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-nocfg-'))
+  const dir = mkdtemp('feishu-nocfg-')
   const result = await run(['--feishu=mock'], dir)
   assert.equal(result.code, 2, 'exit code 2 means "config problem", which the plugin must not restart')
   assert.match(result.stderr, /config-missing/)

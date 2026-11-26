@@ -10,10 +10,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
+import { mkdtemp } from './tmp.mjs'
 import path from 'node:path'
 
-process.env.FEISHU_BRIDGE_STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-question-'))
+process.env.FEISHU_BRIDGE_STATE = mkdtemp('feishu-question-')
 
 const { __test } = await import('../index.js')
 const { Bridge, QUESTION_PATH, QUESTION_HANDBACK_PATH, QUESTION_TIMEOUT_MS } = __test
@@ -40,7 +40,7 @@ function hostCtx({ connection } = {}) {
 }
 
 function makeBridge(ctx) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-question-case-'))
+  const root = mkdtemp('feishu-question-case-')
   process.env.FEISHU_BRIDGE_STATE = root
   const bridge = new Bridge(ctx, { app_id: 'cli_test', app_secret: 'x', allowed_open_ids: ['ou_owner'] }, path.join(root, 'config.json'))
   bridge.groups.load()

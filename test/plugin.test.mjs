@@ -7,10 +7,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
+import { mkdtemp } from './tmp.mjs'
 import path from 'node:path'
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-plugin-'))
+const root = mkdtemp('feishu-plugin-')
 process.env.FEISHU_BRIDGE_STATE = root
 process.env.FEISHU_BRIDGE_LLM_MODULE = ''
 
@@ -91,7 +91,7 @@ function fakeCtx(options = {}) {
 
 /** Give each test its own state directory so one test cannot bind another's session. */
 function freshRoot() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-plugin-case-'))
+  const dir = mkdtemp('feishu-plugin-case-')
   process.env.FEISHU_BRIDGE_STATE = dir
   return dir
 }

@@ -8,10 +8,23 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
-const root = process.env.FEISHU_BRIDGE_STATE ?? path.join(process.env.TEMP ?? '/tmp', 'feishu-smoke')
+const rootOverride = process.env.FEISHU_BRIDGE_STATE
+const root = rootOverride ?? path.join(process.env.TEMP ?? '/tmp', 'feishu-smoke')
 // The fixture dir is ours to create: on a machine that never ran this before the
 // directory does not exist yet, and the config.json write below would ENOENT.
 fs.mkdirSync(root, { recursive: true })
+// …and ours to remove. A fixed name under %TEMP% that nobody cleans up is how
+// 1000+ `feishu*` directories piled up (swept by hand on 2026-11-26). Never remove
+// a directory the caller named with FEISHU_BRIDGE_STATE — that one is theirs.
+if (rootOverride === undefined) {
+  process.once('exit', () => {
+    try {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    } catch {
+      // A leftover fixture is not worth turning a green smoke into a failure.
+    }
+  })
+}
 const relayEntry = path.join(HERE, '..', 'bridge', 'relay.mjs')
 
 const logLines = []

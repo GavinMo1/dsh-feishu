@@ -6,12 +6,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
+import { mkdtemp } from './tmp.mjs'
 import { Readable } from 'node:stream'
 
 // Keep every byte these tests write out of the live bridge state directory.
-process.env.FEISHU_BRIDGE_STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-relay-state-'))
+process.env.FEISHU_BRIDGE_STATE = mkdtemp('feishu-relay-state-')
 
 import { Relay, renderChoices, short } from '../bridge/relay.mjs'
 import { createFeishu } from '../bridge/feishu.mjs'
@@ -363,7 +363,9 @@ test('attachments: a failed download reads as a failure, not as a channel error'
 
 test('attachments: a 33 MB file is offered as two pieces instead of just refused', async () => {
   const { relay, feishu } = makeRelay()
-  const big = path.join(os.tmpdir(), `feishu-big-${Date.now()}.bin`)
+  // Inside a tracked temp dir instead of bare `os.tmpdir()`: a 33 MB sparse file
+  // left behind per run is the same leak the scratch directories had.
+  const big = path.join(mkdtemp('feishu-big-'), 'big.bin')
   const fd = fs.openSync(big, 'w')
   fs.writeSync(fd, Buffer.from([0]), 0, 1, 33 * 1024 * 1024)
   fs.closeSync(fd)

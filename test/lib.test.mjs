@@ -8,6 +8,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
+import { mkdtemp } from './tmp.mjs'
 import path from 'node:path'
 
 import { ABSENT, CORRUPT, OK, RECOVERED, readState, writeState } from '../lib/jsonstore.js'
@@ -18,7 +19,7 @@ import { parseInbound, parseAnswerText, applyClick, fromClicks } from '../lib/co
 import { migrateState, stateBaseFor, STATE_DIR_NAME } from '../lib/paths.js'
 
 function scratch(name) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `feishu-bridge-${name}-`))
+  const dir = mkdtemp(`feishu-bridge-${name}-`)
   return { dir, file: path.join(dir, 'state.json') }
 }
 
@@ -285,7 +286,7 @@ test('groups: an unknown version blocks writes instead of being overwritten', ()
 })
 test('state: a legacy directory is moved once, contents and all', () => {
   assert.equal(STATE_DIR_NAME, 'dsh-feishu')
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-migrate-'))
+  const base = mkdtemp('feishu-migrate-')
   const env = { LOCALAPPDATA: base }
   const legacy = path.join(base, 'cc-feishu-dsh')
   fs.mkdirSync(legacy, { recursive: true })
@@ -304,7 +305,7 @@ test('state: a legacy directory is moved once, contents and all', () => {
 })
 
 test('state: two directories are left alone rather than merged', () => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-migrate-both-'))
+  const base = mkdtemp('feishu-migrate-both-')
   const env = { LOCALAPPDATA: base }
   fs.mkdirSync(path.join(base, 'cc-feishu-dsh'), { recursive: true })
   fs.mkdirSync(path.join(base, 'dsh-feishu'), { recursive: true })
@@ -319,7 +320,7 @@ test('state: two directories are left alone rather than merged', () => {
 })
 
 test('state: an explicit FEISHU_BRIDGE_STATE never migrates anything', () => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-migrate-env-'))
+  const base = mkdtemp('feishu-migrate-env-')
   fs.mkdirSync(path.join(base, 'cc-feishu-dsh'), { recursive: true })
   const result = migrateState({ LOCALAPPDATA: base, FEISHU_BRIDGE_STATE: path.join(base, 'elsewhere') })
   assert.deepEqual(result, { migrated: false, skipped: 'env-override' })
