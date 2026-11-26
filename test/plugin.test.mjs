@@ -678,3 +678,38 @@ test('host commands: an error result keeps the host’s own text for the relay t
     : originalGet(key))
   assert.deepEqual(await bridge.runHostCommand('sess-a', '/compact'), { ok: false, error: 'command-failed', text: 'Compaction cancelled.' })
 })
+
+test('delivery: retry accepts the prefix the chat printed, and refuses a shared one', async () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const bridge = makeBridge(ctx)
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  bridge.recordDelivery({ messageId: 'om_abcdef123456aaa', sessionId: 'sess-a', chatId: 'oc_1', status: 'failed', text: '第一条' })
+  bridge.recordDelivery({ messageId: 'om_abcdef123456bbb', sessionId: 'sess-a', chatId: 'oc_1', status: 'failed', text: '第二条' })
+
+  // 12 characters is what the chat shows: it matches both rows above, so it refuses.
+  const shared = await bridge.retryDelivery('om_abcdef123')
+  assert.equal(shared.ok, false)
+  assert.equal(shared.error, 'ambiguous-id')
+  assert.equal(shared.candidates.length, 2)
+
+  // A longer prefix picks exactly one and replays its text.
+  const unique = await bridge.retryDelivery('om_abcdef123456bbb')
+  assert.equal(unique.ok, true)
+  assert.equal(bridge.deliveries.find((row) => row.messageId === 'om_abcdef123456bbb').status, 'delivered')
+
+  // Nothing matches: unknown-id, not a guess.
+  assert.equal((await bridge.retryDelivery('om_nope')).error, 'unknown-id')
+})
+
+test('ledger: loading never prunes — an old row survives a restart until the next write', () => {
+  const ctx = fakeCtx()
+  const bridge = makeBridge(ctx)
+  const stale = { messageId: 'om_ancient', sessionId: 'sess-a', chatId: 'oc_1', sessionName: '', status: 'failed', reason: 'x', text: '旧消息', at: Date.now() - 30 * 24 * 60 * 60 * 1000, attempts: 1 }
+  fs.writeFileSync(bridge.state.delivery, JSON.stringify({ version: 1, entries: [stale] }), 'utf8')
+  bridge.loadDeliveryLedger()
+  assert.equal(bridge.deliveries.length, 1, 'reading is not pruning')
+  // The next write is what ages it out.
+  bridge.recordDelivery({ messageId: 'om_new', sessionId: 'sess-a', chatId: 'oc_1', status: 'delivered', text: '新消息' })
+  assert.deepEqual(bridge.deliveries.map((row) => row.messageId), ['om_new'])
+})

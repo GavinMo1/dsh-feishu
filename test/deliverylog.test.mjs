@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  DELIVERED, FAILED, UNCERTAIN, MAX_ENTRIES,
+  DELIVERED, FAILED, UNCERTAIN, MAX_ENTRIES, MAX_AGE_MS,
   appendEntry, describeEntry, isDeliveryState, makeEntry, retryVerdict, toList,
 } from '../lib/deliverylog.js'
 
@@ -22,9 +22,10 @@ test('ledger: a host confirmation is delivered, an explicit failure is failed', 
 })
 
 test('ledger: entries are newest-first, bounded, and a repeat id replaces its row', () => {
+  const now = Date.now()
   let list = []
   for (let index = 0; index < MAX_ENTRIES + 5; index += 1) {
-    list = appendEntry(list, makeEntry({ messageId: `om_${index}`, status: DELIVERED, at: index }))
+    list = appendEntry(list, makeEntry({ messageId: `om_${index}`, status: DELIVERED, at: now }), { now })
   }
   assert.equal(list.length, MAX_ENTRIES, 'the bound holds')
   assert.equal(list[0].messageId, `om_${MAX_ENTRIES + 4}`, 'newest first')
@@ -52,4 +53,12 @@ test('ledger: what the chat shows is one line per entry', () => {
   assert.equal(row.messageId, 'om_1234567890ab')
   // The chat line shows the first 12 characters: enough to retry with, short enough to read.
   assert.match(describeEntry(row), /^om_123456789 · .* · delivered · 统筹$/)
+})
+
+test('ledger: entries older than the window age out on the next write', () => {
+  const now = 1_800_000_000_000
+  const fresh = makeEntry({ messageId: 'om_fresh', at: now - 1000 })
+  const stale = makeEntry({ messageId: 'om_stale', at: now - MAX_AGE_MS - 1 })
+  const list = appendEntry(appendEntry([], stale, { now }), fresh, { now })
+  assert.deepEqual(list.map((row) => row.messageId), ['om_fresh'], 'the stale row is gone after an append')
 })

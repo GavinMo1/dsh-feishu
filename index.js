@@ -133,16 +133,24 @@ class Bridge {
     this.hostRequire = undefined
   }
 
-  async start() {
-    this.groups.load()
-    // The ledger survives a restart: an `uncertain` row from before is exactly what
-    // a human needs to see afterwards.
+  /**
+   * Read the delivery ledger from disk. READ ONLY: an old row is not pruned here.
+   * Pruning happens on the next append, so a restart never rewrites the file just
+   * by starting.
+   */
+  loadDeliveryLedger() {
     const ledger = readState(this.state.delivery, (value) => (value !== null && typeof value === 'object' ? null : 'not an object'))
     if (ledger.kind === CORRUPT) log('delivery-corrupt', { detail: ledger.detail })
     this.deliveries = ledger.kind === OK || ledger.kind === RECOVERED
       ? (Array.isArray(ledger.value?.entries) ? ledger.value.entries : [])
       : []
     if (this.deliveries.length > 0) log('delivery-loaded', { entries: this.deliveries.length })
+    return this.deliveries
+  }
+
+  async start() {
+    this.groups.load()
+    this.loadDeliveryLedger()
     if (this.groups.unusable) {
       log('groups-unusable', { kind: this.groups.loadedAs, detail: this.groups.loadDetail })
       this.refuseGroupRouting = true
@@ -644,9 +652,21 @@ class Bridge {
    * arrived runs the instruction twice.
    */
   async retryDelivery(messageId, { force = false } = {}) {
-    const entry = this.deliveries.find((row) => row.messageId === messageId)
+    // The chat only prints a 12-character prefix, so a prefix has to work. A
+    // prefix that matches more than one row is refused, never guessed: replaying
+    // the wrong row replays somebody else's instruction.
+    const wanted = String(messageId ?? '')
+    let entry = this.deliveries.find((row) => row.messageId === wanted)
+    if (entry === undefined && wanted !== '') {
+      const matches = this.deliveries.filter((row) => String(row.messageId).startsWith(wanted))
+      if (matches.length > 1) {
+        return { ok: false, error: 'ambiguous-id', candidates: matches.slice(0, 5).map((row) => row.messageId) }
+      }
+      entry = matches[0]
+    }
     const verdict = retryVerdict(entry, { force })
     if (verdict.ok !== true) return { ok: false, error: verdict.reason }
+    messageId = entry.messageId
     const result = await this.deliver({
       sessionId: entry.sessionId,
       text: entry.text,

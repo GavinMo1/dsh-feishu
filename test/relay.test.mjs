@@ -617,3 +617,11 @@ test('compact: the six host failure codes each get human wording', async () => {
   }
   assert.match(compactOutcomeText({ ok: true, text: 'No compactable history yet.' }), /还太短/)
 })
+
+test('compact: the "no such command" sentence states the fact and names no plugins', async () => {
+  const { compactOutcomeText } = await import('../bridge/relay.mjs')
+  const text = compactOutcomeText({ ok: false, error: 'unknown-command' })
+  assert.match(text, /这台 DSH 没有 \/compact 命令/)
+  // Naming plugins here once sent people to "enable" rows that were already working.
+  assert.doesNotMatch(text, /compaction-basic|command-compact/)
+})

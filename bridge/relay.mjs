@@ -1378,9 +1378,11 @@ class Relay {
         ? '这条的结果不确定，补发可能让同一件事跑两遍；确认要发就加 `--force`。'
         : result?.error === 'already-delivered'
           ? '这条已经确认送达，不用补发。'
-          : result?.error === 'unknown-id'
-            ? '账本里没有这个 id（用 `/delivery` 看前缀）。'
-            : `补发失败：${result?.error ?? '未知原因'}`
+          : result?.error === 'ambiguous-id'
+            ? `这个前缀对上 ${Array.isArray(result.candidates) ? result.candidates.length : '几'} 条，给长一点：${(result.candidates ?? []).map((id) => String(id).slice(0, 20)).join(', ')}`
+            : result?.error === 'unknown-id'
+              ? '账本里没有这个 id。只保留最近 7 天 / 500 条，更早的已经滚掉了（用 `/delivery` 看当前在的）。'
+              : `补发失败：${result?.error ?? '未知原因'}`
     await this.sendNotice({ chatId: event.chatId, text })
   }
 
@@ -1440,7 +1442,9 @@ export function compactOutcomeText(result, extra = '') {
     return text === '' ? '压缩完成。' : `压缩完成：${text}`
   }
   if (result?.error === 'unknown-command' || result?.error === 'no-command-service') {
-    return '这台 DSH 没有 /compact：需要启用 compaction-basic 与 command-compact 两个插件。'
+    // Just the fact. Naming plugins here once sent people to "enable" two rows
+    // that the plugin list reported as disabled while /compact demonstrably worked.
+    return '这台 DSH 没有 /compact 命令。'
   }
   if (result?.error === 'session/not-found' || result?.error === 'route-mismatch') {
     return '这个会话当前打不开，压不了。'
