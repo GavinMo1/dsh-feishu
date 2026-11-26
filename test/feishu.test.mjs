@@ -9,6 +9,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { Readable } from 'node:stream'
 
 import {
   CHAT_GONE_CODES,
@@ -19,6 +20,7 @@ import {
   credentialStopVerdict,
   feishuErrorCode,
   normalizeInbound,
+  resourceBuffer,
   tokenVerdict,
   verifyCredentialWith,
 } from '../bridge/feishu.mjs'
@@ -35,6 +37,11 @@ function realClient(overrides = {}) {
             if (overrides.chatGet !== undefined) return overrides.chatGet(params)
             return { data: { chat_status: 'active' } }
           },
+          update: async (payload) => {
+            calls.push({ kind: 'chat.update', payload })
+            if (overrides.chatUpdate !== undefined) return overrides.chatUpdate(payload)
+            return { code: 0, data: {} }
+          },
         },
         messageReaction: {
           create: async (payload) => {
@@ -46,6 +53,14 @@ function realClient(overrides = {}) {
             calls.push({ kind: 'messageReaction.delete', payload })
             if (overrides.unreact !== undefined) return overrides.unreact(payload)
             return { code: 0 }
+          },
+        },
+        messageResource: {
+          get: async (payload) => {
+            calls.push({ kind: 'messageResource.get', payload })
+            const stream = overrides.resource !== undefined ? overrides.resource(payload) : Readable.from([Buffer.from('canned')])
+            // The SDK wrapper resolves `getReadableStream()` to the HTTP response.
+            return { getReadableStream: async () => stream }
           },
         },
       },
@@ -208,4 +223,62 @@ test('inbound: a merged-forward message says what it is, not a bare type name', 
   // Only the prefix is asserted: the wording can change, the fact that the model
   // gets a sentence instead of "[merge_forward]" cannot.
   assert.ok(normalized.text.startsWith('[合并转发]'))
+})
+
+test('resourceBuffer: every shape the SDK can hand back becomes one Buffer', async () => {
+  assert.equal((await resourceBuffer(Buffer.from('abc'))).toString(), 'abc')
+  assert.equal((await resourceBuffer({ buffer: Buffer.from('xyz') })).toString(), 'xyz')
+  const bytes = new Uint8Array([97, 98])
+  assert.equal((await resourceBuffer({ arrayBuffer: async () => bytes.buffer })).toString(), 'ab')
+  assert.equal((await resourceBuffer({ stream: Readable.from([Buffer.from('p'), Buffer.from('q')]) })).toString(), 'pq')
+  await assert.rejects(() => resourceBuffer({ stream: 42 }), /无法识别/)
+  await assert.rejects(() => resourceBuffer({ stream: Readable.from([]) }), /空内容/)
+})
+
+test('resourceBuffer: a content-length that disagrees with the bytes is reported', async () => {
+  const logged = []
+  const stream = Readable.from([Buffer.from('short')])
+  stream.headers = { 'content-length': '500' }
+  const buffer = await resourceBuffer({ stream }, { log: (event, detail) => logged.push({ event, detail }), messageId: 'om_1' })
+  assert.equal(buffer.toString(), 'short', 'the bytes we actually got are what the caller keeps')
+  assert.equal(logged[0].event, 'resource-length-mismatch')
+  assert.equal(logged[0].detail.bytes, 5)
+  assert.equal(logged[0].detail.declared, 500)
+})
+
+test('download: the real client returns a STREAM, never a Buffer in a stream-shaped hole', async () => {
+  const { client, calls } = realClient({
+    resource: () => Readable.from([Buffer.from('image-bytes')]),
+  })
+  const result = await client.downloadResource({ messageId: 'om_1', fileKey: 'k', type: 'image', name: 'a.png' })
+  assert.equal(typeof result.stream.pipe, 'function', 'a stream, so the caller must drain it')
+  assert.equal(result.buffer, undefined, 'and not something that looks like bytes')
+  assert.equal((await resourceBuffer(result)).toString(), 'image-bytes')
+  const get = calls.find((call) => call.kind === 'messageResource.get')
+  assert.deepEqual(get.payload.path, { message_id: 'om_1', file_key: 'k' })
+})
+
+test('download: the mock client returns a stream too, so this path is testable', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-mock-'))
+  const client = createFeishu({ mode: 'mock', mockDir: dir })
+  const result = await client.downloadResource({ messageId: 'om_9', fileKey: 'fk', type: 'image', name: 'a.png' })
+  assert.equal(typeof result.stream.pipe, 'function')
+  assert.equal((await resourceBuffer(result)).toString(), 'mock-resource:fk:image')
+})
+
+test('rename: the real client sends only the new name', async () => {
+  const { client, calls } = realClient()
+  const result = await client.updateChat('oc_1', { name: '新群名' })
+  assert.deepEqual(result, { ok: true })
+  const update = calls.find((call) => call.kind === 'chat.update')
+  assert.deepEqual(update.payload, { path: { chat_id: 'oc_1' }, data: { name: '新群名' } })
+})
+
+test('rename: the mock client renames its own chat and refuses an unknown one', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-mock-'))
+  const client = createFeishu({ mode: 'mock', mockDir: dir })
+  const chat = await client.createChat({ name: 'DSH · 统筹', ownerOpenId: 'ou_1' })
+  assert.deepEqual(await client.updateChat(chat.chatId, { name: '改名了' }), { ok: true })
+  assert.equal(client.dump().chats[0].name, '改名了')
+  await assert.rejects(() => client.updateChat('oc_nope', { name: 'x' }), (error) => error.code === 232006)
 })

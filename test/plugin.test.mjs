@@ -479,3 +479,17 @@ test('bindings: markChatDead closes the row and persists it', () => {
   // question claims) — until 0.1.6 nothing ever wrote it.
   assert.equal(bridge.groups.entryForSession('sess-a').state, 'dead')
 })
+
+test('bindings: renaming updates the card model so the next patch carries the new name', async () => {
+  const { CardModel } = await import('../lib/cardmodel.js')
+  const ctx = fakeCtx()
+  const bridge = makeBridge(ctx)
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  // A card already on screen keeps its own copy of the name.
+  const model = new CardModel({ sessionName: 'DSH · A' })
+  bridge.cards.set('sess-a', model)
+  const result = bridge.handlers().renameBinding({ sessionId: 'sess-a', name: 'DSH · 新名' })
+  assert.equal(result.ok, true)
+  assert.equal(model.sessionName, 'DSH · 新名', 'snapshot() reads this field, so the next patch is renamed')
+  assert.equal(bridge.groups.entryForSession('sess-a').name, 'DSH · 新名')
+})

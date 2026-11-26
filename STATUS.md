@@ -147,3 +147,26 @@ node test/smoke.mjs        (FEISHU_BRIDGE_STATE=<temp>)
 **为什么附件那条只有图片出问题、文件没事**：文件走的是**出站**（`present` → `file/send` → `relay.sendFileToChat` → `feishu.sendFile`），全程只在桥这一侧；而**入站**图片/文件走的是 relay→宿主的 IPC 请求，那条线上宿主少了方法。方向写反了，不是权限问题。
 
 **`im:resource` 的实测结论**：用租户 token 打两个故意写错的资源地址——`GET /im/v1/messages/:id/resources/no_such_key` 回 `234003 File not in msg.`、`GET /im/v1/images/no_such_image_key` 回 `234001 Invalid request param.`。**都是参数校验错，不是权限错**（权限不足会是 99991672 一类），所以 scope 在，旧文案「可能缺 im:resource 权限」是误导，已删。
+
+## 0.1.8 —— 收图真的能落盘了 + `/rename` 改群名（2026-11-26）
+
+### 收图：流被当成 Buffer 写盘
+
+真机第二次报错：`The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received an instance of IncomingMessage`。
+
+- **根因**：`feishu.downloadResource` 里 `const buffer = await response.getReadableStream()` —— SDK 的 `getReadableStream()` 给的是 **HTTP 响应对象**（`IncomingMessage`），名字里带 "Stream" 但不是字节；上一版把它当 Buffer 直接 `writeFileSync`。
+- **修法**：新增 `resourceBuffer()`（`bridge/feishu.mjs`），接受 Buffer / TypedArray / ArrayBuffer / 带 `arrayBuffer()`/`buffer()` 的对象 / 可读流（`for await` 逐块收），统一成**一个** Buffer；**先抽干再落盘**，所以中途断流不会在 `inbox` 里留半个文件。`content-length` 与实际字节数不一致时记 `resource-length-mismatch`。
+- **一个自己踩的坑（测试抓到）**：`result.buffer` 想当"payload 字段"，但 Buffer/TypedArray 自带 `.buffer`（它的底层 ArrayBuffer）——先读它会拿到整个 8 KB 池而不是内容。现在**先判字节类型再看字段**。
+- **为什么不用 SDK 自带的 `r.writeFile(path)`**：它确实存在（`types/index.d.ts` 里有），但用它就等于生产走一条单测验不到的路——0.1.6 那个 bug 正是"只在真机上走的那条路"没被覆盖。这里保持**一条路径**：我们自己抽干。
+- **mock 也改成返回流**（两段 chunk + `headers`），所以这条路径现在有单测；入站**文件/视频**与图片走同一个 `downloadAttachment`，一处修好全覆盖。
+- 测试：`a stream response is drained into a buffer before it is written`、`a stream that breaks halfway leaves no file behind`、`a broken download reads as a failure with a reason in the chat`、`an inbound file takes the same drain path as an image`、`resourceBuffer: every shape…`、`a content-length that disagrees…`、两条客户端 `download` 用例。
+
+### `/rename` 真改群名
+
+- **权限实测**（只读 config、没打印 secret）：`GET /im/v1/chats/oc_5cf4e20a…` → `code=0 name="DSH · 统筹"`；`PUT` 同一个名字 → **`code=0`**；再 `GET` 名字没变。**现有 `im:chat` 就够，不用申请 `im:chat:update`**。
+- 行为：名字先 `.trim().slice(0, 60)`（飞书建议 ≤60）；**先写映射**（`renameBinding`，失败就停，不碰群名），再 `PUT` 群名；成功/失败分别回一句人话，失败按 `232002`/`232016`（不是管理员）、`230027`（缺 scope，开完要发版）、其它（带错误码）分流。
+- 文案：`/rename` 用法串与 `/help` 表里那句自相矛盾的"只改映射显示名"已改成"改飞书群名与映射显示名"。
+- 卡片跟名：`renameBinding` 顺带把该会话 `CardModel` 的 `sessionName` 写掉（`snapshot()` 每次渲染都读它）。**已发出的那张卡不会立刻变**，要等下一轮第一个事件 patch——这句写进了 README。
+- 测试：`relay.test.mjs` 六条（双改、非管理员、缺 scope、其它码、映射失败不碰群名、70 字截到 60）+ `feishu.test.mjs` 两条（real 只传 name、mock 改名与 232006）+ `plugin.test.mjs` 一条（CardModel 跟名）。
+
+**仍未验**：真机上「`/rename` 之后飞书群名确实变了」这一步——我是用同一对凭据对**真群**做了一次 no-op PUT 拿到 `code=0`，没有真的改用户群的名字；`232002`/`230027` 两条分支也只有单测，没有真机样本。

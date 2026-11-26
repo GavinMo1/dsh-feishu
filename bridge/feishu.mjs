@@ -9,6 +9,7 @@
 // holds except at construction.
 import fs from 'node:fs'
 import path from 'node:path'
+import { Readable } from 'node:stream'
 
 import { isAckEmoji, ACK_EMOJI } from '../lib/receipt.js'
 
@@ -110,6 +111,56 @@ export function assertAckEmoji(emoji) {
     throw new Error(`feishu: "${String(emoji)}" is not an acknowledgement emoji (expected one of ${ACK_EMOJI.join(', ')})`)
   }
   return emoji
+}
+
+/**
+ * Read a download response into ONE Buffer.
+ *
+ * The SDK hands back a stream (`getReadableStream()` resolves to the HTTP
+ * response); treating that object as bytes is what put
+ * `The "data" argument must be of type string or an instance of Buffer ...
+ * Received an instance of IncomingMessage` in front of the user.
+ *
+ * Accepted shapes: Buffer / TypedArray / ArrayBuffer, something with
+ * `arrayBuffer()` or `buffer()`, or a Node readable stream (async-iterated).
+ * A declared `content-length` that disagrees with the bytes received is logged:
+ * a truncated body that "succeeded" is how a file arrives corrupt.
+ *
+ * @param {{stream?: any, buffer?: any, declaredBytes?: number}|any} result
+ * @param {{log?: (event: string, detail?: object) => void, messageId?: string, type?: string}} [context]
+ * @returns {Promise<Buffer>}
+ */
+export async function resourceBuffer(result, context = {}) {
+  // Bytes first. A Buffer or TypedArray HAS a `.buffer` property (its backing
+  // store), so reading `result.buffer` before checking the shape hands back the
+  // whole 8 KB pool instead of the payload.
+  if (Buffer.isBuffer(result)) return result
+  if (ArrayBuffer.isView(result)) return Buffer.from(result.buffer, result.byteOffset, result.byteLength)
+  if (result instanceof ArrayBuffer) return Buffer.from(result)
+  const source = result?.stream ?? result?.buffer ?? result
+  if (source === undefined || source === null) throw new Error('飞书没有返回内容')
+  if (Buffer.isBuffer(source)) return source
+  if (ArrayBuffer.isView(source)) return Buffer.from(source.buffer, source.byteOffset, source.byteLength)
+  if (source instanceof ArrayBuffer) return Buffer.from(source)
+  if (typeof source.arrayBuffer === 'function') return Buffer.from(await source.arrayBuffer())
+  if (typeof source.buffer === 'function') return Buffer.from(await source.buffer())
+
+  const readable = typeof source.pipe === 'function' || typeof source[Symbol.asyncIterator] === 'function'
+  if (!readable) throw new Error(`下载返回的类型无法识别（${Object.prototype.toString.call(source)}）`)
+
+  const chunks = []
+  let bytes = 0
+  for await (const chunk of source) {
+    const piece = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    chunks.push(piece)
+    bytes += piece.length
+  }
+  if (bytes === 0) throw new Error('飞书返回了空内容')
+  const declared = Number(result?.declaredBytes ?? source?.headers?.['content-length'])
+  if (Number.isFinite(declared) && declared !== bytes) {
+    context.log?.('resource-length-mismatch', { messageId: context.messageId, type: context.type, declared, bytes })
+  }
+  return Buffer.concat(chunks, bytes)
 }
 
 /**
@@ -303,12 +354,30 @@ function createMockClient({ dir, log }) {
       }
       record('unreact', { messageId, reactionId })
     },
+    /** Rename the group. The mock keeps chats in `state`, so tests can assert it. */
+    async updateChat(chatId, { name }) {
+      const chat = state.chats.find((item) => item.chatId === chatId)
+      if (chat === undefined) throw Object.assign(new Error(`mock: no chat ${chatId}`), { code: 232006 })
+      chat.name = name
+      record('updateChat', { chatId, name })
+      persist()
+      return { ok: true }
+    },
+    /**
+     * Hand back a READABLE STREAM, like the real client does.
+     *
+     * It used to write the file itself and return `{ path }`, which meant the
+     * relay's "drain the response" path was never exercised in any test — and the
+     * live run then handed an IncomingMessage to `writeFileSync`.
+     */
     async downloadResource({ messageId, fileKey, type, name }) {
-      const target = path.join(dir, 'inbox', `${messageId}_${String(name).replace(/[^\w.-]/g, '_')}`)
-      fs.mkdirSync(path.dirname(target), { recursive: true })
-      fs.writeFileSync(target, `mock-resource:${fileKey}:${type}`, 'utf8')
-      record('downloadResource', { messageId, fileKey, type, target })
-      return { path: target }
+      const body = Buffer.from(`mock-resource:${fileKey}:${type}`, 'utf8')
+      record('downloadResource', { messageId, fileKey, type, bytes: body.length })
+      // Two chunks, so a consumer that forgets to concatenate gets caught.
+      const half = Math.max(1, Math.floor(body.length / 2))
+      const stream = Readable.from([body.subarray(0, half), body.subarray(half)])
+      stream.headers = { 'content-length': String(body.length) }
+      return { stream, name }
     },
     async sendFile(chatId, filePath, name) {
       const messageId = `om_mock_${state.nextMessage++}`
@@ -439,6 +508,18 @@ function createRealClient({ appId, appSecret, log, __base }) {
       }
       return chatAliveVerdict({ status: info?.data?.chat_status })
     },
+    /**
+     * PUT /open-apis/im/v1/chats/:chat_id — only `name`; a field that is not sent
+     * is not updated, so the avatar and description are left alone.
+     *
+     * Scope: `im:chat:update` OR `im:chat`. Creating a group already needs
+     * `im:chat`, and the live app answered code 0 on 2026-11-26 with its existing
+     * scope, so nothing new has to be applied for.
+     */
+    async updateChat(chatId, { name }) {
+      await base.im.v1.chat.update({ path: { chat_id: chatId }, data: { name } })
+      return { ok: true }
+    },
     /** Acknowledge the user's own message with one of the three emojis. */
     async react(messageId, emoji) {
       assertAckEmoji(emoji)
@@ -456,8 +537,12 @@ function createRealClient({ appId, appSecret, log, __base }) {
         path: { message_id: sourceMessageId, file_key: fileKey },
         params: { type },
       })
-      const buffer = await response.getReadableStream()
-      return { buffer, name }
+      // `getReadableStream()` resolves to the HTTP response (an IncomingMessage).
+      // Returning it as `buffer` is what put "Received an instance of
+      // IncomingMessage" in front of the user: the caller wrote a stream to disk.
+      const stream = await response.getReadableStream()
+      const declared = Number(stream?.headers?.['content-length'] ?? Number.NaN)
+      return { stream, name, declaredBytes: Number.isFinite(declared) ? declared : undefined }
     },
     async sendFile(chatId, filePath) {
       const upload = await base.im.v1.file.create({ data: { file_type: 'stream', file_name: path.basename(filePath), file: fs.createReadStream(filePath) } })

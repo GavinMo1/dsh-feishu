@@ -22,7 +22,7 @@ import { files } from '../lib/paths.js'
 import { progressCard, questionCard, noticeCard, resultCards, gistOf, serialize, splitForText, truncateBytes, TEXT_BYTE_LIMIT } from '../lib/cards.js'
 import { ChatRateLimiter } from '../lib/ratelimit.js'
 import { parseInbound, parseAnswerText, applyClick } from '../lib/commands.js'
-import { createFeishu, credentialStopVerdict, chatAliveVerdict, normalizeInbound, normalizeCardAction } from './feishu.mjs'
+import { createFeishu, credentialStopVerdict, chatAliveVerdict, feishuErrorCode, resourceBuffer, normalizeInbound, normalizeCardAction } from './feishu.mjs'
 import { receiptFor } from '../lib/receipt.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -524,6 +524,10 @@ class Relay {
    * one, and every picture arrived as `[image 下载失败：unsupported-method——可能缺
    * im:resource 权限]` — a channel error dressed up as a permissions problem.
    *
+   * The response is a STREAM, not bytes: it is drained into one Buffer before
+   * anything touches the disk, so a body that breaks halfway leaves no file
+   * behind (and no IncomingMessage is ever handed to `writeFileSync`).
+   *
    * @returns {Promise<{path: string}>} where the bytes landed.
    */
   async downloadAttachment(event, resource) {
@@ -531,14 +535,13 @@ class Relay {
     const result = await this.feishu.downloadResource({
       messageId: event.messageId, fileKey: resource.fileKey, type: resource.type, name: resource.name,
     })
-    if (typeof result?.path === 'string' && result.path !== '') return { path: result.path }
-    if (result?.buffer === undefined) throw new Error('飞书没有返回内容')
+    const buffer = await resourceBuffer(result, { log, messageId: event.messageId, type: resource.type })
     const dir = files().inbox
     fs.mkdirSync(dir, { recursive: true })
     const safeName = String(resource.name ?? 'file').replace(/[^\w.-]/g, '_')
     const target = path.join(dir, `${event.messageId}_${safeName}`)
-    fs.writeFileSync(target, result.buffer)
-    log('resource-downloaded', { messageId: event.messageId, type: resource.type, bytes: result.buffer.length })
+    fs.writeFileSync(target, buffer)
+    log('resource-downloaded', { messageId: event.messageId, type: resource.type, bytes: buffer.length })
     return { path: target }
   }
 
@@ -1149,9 +1152,11 @@ class Relay {
   }
 
   async commandRename(args, event) {
-    const name = String(args ?? '').trim()
+    // 60 is Feishu's recommendation for a group name; trimming here means the
+    // call never fails for a reason the user cannot see.
+    const name = String(args ?? '').trim().slice(0, 60)
     if (name === '') {
-      await this.sendNotice({ chatId: event.chatId, text: '用法：`/rename <新群名>`。只改飞书群名与映射里的显示名，不改会话标题。' })
+      await this.sendNotice({ chatId: event.chatId, text: '用法：`/rename <新群名>`。同时改飞书群名和映射里的显示名，不改会话标题。' })
       return
     }
     const routed = await this.channel.request('resolveChat', { chatId: event.chatId })
@@ -1159,8 +1164,34 @@ class Relay {
       await this.sendNotice({ chatId: event.chatId, text: '这个群还没绑会话。' })
       return
     }
-    await this.channel.request('renameBinding', { sessionId: routed.sessionId, name })
-    await this.sendNotice({ chatId: event.chatId, text: `映射里的显示名改成「${name}」了。飞书群名要改请自己在群设置里改（那需要额外权限）。` })
+    // The display name goes first and unconditionally: every card, notice and
+    // resolveChat answer reads it, and a failed group rename must not cost it.
+    const bound = await this.channel.request('renameBinding', { sessionId: routed.sessionId, name })
+    if (bound?.ok !== true) {
+      await this.sendNotice({ chatId: event.chatId, text: `映射里的名字没写进去（${bound?.error ?? '未知原因'}），群名也没改。` })
+      return
+    }
+    let renamed = false
+    let why = ''
+    try {
+      await this.feishu.updateChat(event.chatId, { name })
+      renamed = true
+      this.count('updateChat')
+    } catch (error) {
+      const code = feishuErrorCode(error)
+      why = code === 232002 || code === 232016
+        ? '，我不是这个群的管理员'
+        : code === 230027
+          ? '，应用缺 im:chat:update 权限（后台开完还要发版才生效）'
+          : code === undefined ? '' : `（错误码 ${code}）`
+      log('rename-chat-failed', { chatId: event.chatId, code, detail: String(error && error.message) })
+    }
+    await this.sendNotice({
+      chatId: event.chatId,
+      text: renamed
+        ? `飞书群名和映射里的显示名都改成「${name}」了。`
+        : `映射里的显示名改成「${name}」了；飞书群名没改成功${why}，要改请自己在群设置里改。`,
+    })
   }
 
   async commandStatus(event) {
@@ -1216,7 +1247,7 @@ function helpText() {
     '`/list` 列会话与绑定状态',
     '`/stop` 停止当前回合',
     '`/steer <一句话>` 插进当前回合的下一步',
-    '`/rename <新名>` 改映射里的显示名',
+    '`/rename <新名>` 改飞书群名与映射显示名',
     '`/status` 连接态、当前会话、用量',
     '`/diag` 通链路自检',
     '`/help` 这张表',

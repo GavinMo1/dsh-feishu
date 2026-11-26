@@ -8,6 +8,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { Readable } from 'node:stream'
 
 // Keep every byte these tests write out of the live bridge state directory.
 process.env.FEISHU_BRIDGE_STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-relay-state-'))
@@ -314,4 +315,128 @@ test('dead chat: a notice without a session tells the host nothing', async () =>
   await relay.sendNotice({ chatId: 'oc_1', text: 'hi' })
   assert.equal(channel.requests.some((request) => request.method === 'markChatDead'), false,
     'no sessionId, so no binding to close')
+})
+
+test('attachments: a stream response is drained into a buffer before it is written', async () => {
+  const feishu = fakeFeishu()
+  // The real client returns the HTTP response; the failure this pins was handing
+  // that object straight to writeFileSync.
+  feishu.downloadResource = async () => ({
+    stream: Readable.from([Buffer.from('part-one|'), Buffer.from('part-two')]),
+    name: 'shot.png',
+    declaredBytes: 17,
+  })
+  const { relay } = makeRelay({ feishu })
+  const inbound = event({ messageId: 'om_stream', resources: [{ fileKey: 'k', type: 'image', name: 'shot.png' }] })
+  const saved = await relay.downloadAttachment(inbound, inbound.resources[0])
+  assert.equal(fs.readFileSync(saved.path, 'utf8'), 'part-one|part-two', 'both chunks land, in order')
+})
+
+test('attachments: a stream that breaks halfway leaves no file behind', async () => {
+  const feishu = fakeFeishu()
+  feishu.downloadResource = async () => ({
+    stream: Readable.from((async function* broken() {
+      yield Buffer.from('half-a-file')
+      throw new Error('socket hang up')
+    })()),
+    name: 'shot.png',
+  })
+  const { relay } = makeRelay({ feishu })
+  const inbound = event({ messageId: 'om_broken', resources: [{ fileKey: 'k', type: 'image', name: 'shot.png' }] })
+  await assert.rejects(() => relay.downloadAttachment(inbound, inbound.resources[0]), /socket hang up/)
+  const inbox = files().inbox
+  const leftovers = fs.existsSync(inbox) ? fs.readdirSync(inbox).filter((name) => name.startsWith('om_broken')) : []
+  assert.deepEqual(leftovers, [], 'a partial body never becomes a file')
+})
+
+test('attachments: a broken download reads as a failure with a reason in the chat', async () => {
+  const feishu = fakeFeishu()
+  feishu.downloadResource = async () => ({
+    stream: Readable.from((async function* broken() {
+      yield Buffer.from('x')
+      throw new Error('socket hang up')
+    })()),
+    name: 'x.png',
+  })
+  const { relay, channel } = makeRelay({ feishu, answers: { resolveChat: { sessionId: 's1', sessionName: 'S' }, deliver: { ok: true } } })
+  await relay.dispatch(event({ messageId: 'om_broken_dispatch', text: '看图', resources: [{ fileKey: 'k', type: 'image', name: 'x.png' }] }))
+  const delivered = channel.requests.find((request) => request.method === 'deliver')
+  assert.match(delivered.params.text, /\[image 下载失败：socket hang up\]/)
+})
+
+test('attachments: an inbound file takes the same drain path as an image', async () => {
+  const feishu = fakeFeishu()
+  const seen = []
+  feishu.downloadResource = async ({ type }) => {
+    seen.push(type)
+    return { stream: Readable.from([Buffer.from('pdf-bytes')]), name: 'doc.pdf' }
+  }
+  const { relay } = makeRelay({ feishu })
+  const inbound = event({ messageId: 'om_file', resources: [{ fileKey: 'k', type: 'file', name: 'doc.pdf' }] })
+  const saved = await relay.downloadAttachment(inbound, inbound.resources[0])
+  assert.equal(fs.readFileSync(saved.path, 'utf8'), 'pdf-bytes')
+  assert.deepEqual(seen, ['file'])
+})
+
+// --- 0.1.8: /rename changes the group, not just the table ----------------------
+
+const renameEvent = (chatId = 'oc_1') => event({ messageId: `om_rename_${Math.random()}`, chatId, text: '/rename 新群名' })
+
+test('rename: the mapping and the group are both renamed', async () => {
+  const feishu = fakeFeishu()
+  const renamed = []
+  feishu.updateChat = async (chatId, { name }) => { renamed.push({ chatId, name }); return { ok: true } }
+  const { relay, channel, feishu: f } = makeRelay({
+    feishu,
+    answers: { resolveChat: { sessionId: 's1', sessionName: 'S' }, renameBinding: { ok: true } },
+  })
+  await relay.commandRename('新群名', renameEvent())
+  assert.deepEqual(renamed, [{ chatId: 'oc_1', name: '新群名' }])
+  assert.deepEqual(channel.requests.find((r) => r.method === 'renameBinding').params, { sessionId: 's1', name: '新群名' })
+  assert.match(f.texts.at(-1).text, /飞书群名和映射里的显示名都改成「新群名」了/)
+})
+
+test('rename: a missing admin right says so instead of failing silently', async () => {
+  const feishu = fakeFeishu()
+  feishu.updateChat = async () => { throw Object.assign(new Error('no permission'), { response: { data: { code: 232002 } } }) }
+  const { relay, feishu: f } = makeRelay({ feishu, answers: { resolveChat: { sessionId: 's1' }, renameBinding: { ok: true } } })
+  await relay.commandRename('新名', renameEvent())
+  assert.match(f.texts.at(-1).text, /映射里的显示名改成「新名」了/)
+  assert.match(f.texts.at(-1).text, /我不是这个群的管理员/)
+})
+
+test('rename: a missing scope is named as a scope, not as a group problem', async () => {
+  const feishu = fakeFeishu()
+  feishu.updateChat = async () => { throw Object.assign(new Error('scope'), { response: { data: { code: 230027 } } }) }
+  const { relay, feishu: f } = makeRelay({ feishu, answers: { resolveChat: { sessionId: 's1' }, renameBinding: { ok: true } } })
+  await relay.commandRename('新名', renameEvent())
+  assert.match(f.texts.at(-1).text, /im:chat:update/)
+})
+
+test('rename: any other code is shown as-is', async () => {
+  const feishu = fakeFeishu()
+  feishu.updateChat = async () => { throw Object.assign(new Error('odd'), { response: { data: { code: 232009 } } }) }
+  const { relay, feishu: f } = makeRelay({ feishu, answers: { resolveChat: { sessionId: 's1' }, renameBinding: { ok: true } } })
+  await relay.commandRename('新名', renameEvent())
+  assert.match(f.texts.at(-1).text, /错误码 232009/)
+})
+
+test('rename: a refused mapping write stops before touching the group', async () => {
+  const feishu = fakeFeishu()
+  let called = 0
+  feishu.updateChat = async () => { called += 1; return { ok: true } }
+  const { relay, feishu: f } = makeRelay({ feishu, answers: { resolveChat: { sessionId: 's1' }, renameBinding: { ok: false } } })
+  await relay.commandRename('新名', renameEvent())
+  assert.equal(called, 0, 'the group is only renamed once the table write succeeded')
+  assert.match(f.texts.at(-1).text, /映射里的名字没写进去/)
+})
+
+test('rename: a 70-character name is trimmed to Feishu’s 60', async () => {
+  const feishu = fakeFeishu()
+  const renamed = []
+  feishu.updateChat = async (chatId, { name }) => { renamed.push(name); return { ok: true } }
+  const { relay, channel } = makeRelay({ feishu, answers: { resolveChat: { sessionId: 's1' }, renameBinding: { ok: true } } })
+  await relay.commandRename('x'.repeat(70), renameEvent())
+  assert.equal(renamed[0].length, 60)
+  assert.equal(channel.requests.find((r) => r.method === 'renameBinding').params.name.length, 60)
 })
