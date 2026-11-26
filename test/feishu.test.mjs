@@ -21,6 +21,8 @@ import {
   feishuErrorCode,
   normalizeInbound,
   resourceBuffer,
+  sniffExtension,
+  attachmentName,
   tokenVerdict,
   verifyCredentialWith,
 } from '../bridge/feishu.mjs'
@@ -281,4 +283,50 @@ test('rename: the mock client renames its own chat and refuses an unknown one', 
   assert.deepEqual(await client.updateChat(chat.chatId, { name: '改名了' }), { ok: true })
   assert.equal(client.dump().chats[0].name, '改名了')
   await assert.rejects(() => client.updateChat('oc_nope', { name: 'x' }), (error) => error.code === 232006)
+})
+
+// --- 0.1.8.x: the extension comes from the bytes --------------------------------
+
+const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00])
+const JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+const GIF_BYTES = Buffer.from('GIF89a------', 'latin1')
+const WEBP_BYTES = Buffer.concat([Buffer.from('RIFF', 'latin1'), Buffer.from([0x24, 0x00, 0x00, 0x00]), Buffer.from('WEBPVP8 ', 'latin1')])
+const UNKNOWN_BYTES = Buffer.from('just some bytes that are not an image', 'utf8')
+
+test('sniff: the four shapes a Feishu image actually arrives in', () => {
+  assert.equal(sniffExtension(PNG_BYTES), '.png')
+  assert.equal(sniffExtension(JPEG_BYTES), '.jpg')
+  assert.equal(sniffExtension(GIF_BYTES), '.gif')
+  assert.equal(sniffExtension(WEBP_BYTES), '.webp')
+  assert.equal(sniffExtension(UNKNOWN_BYTES), undefined)
+})
+
+test('attachmentName: a WebP body called .png is written as .webp', () => {
+  const named = attachmentName({ name: 'image.png', contentType: 'image/png', bytes: WEBP_BYTES })
+  assert.equal(named.fileName, 'image.webp')
+  assert.equal(named.extension, '.webp')
+  assert.equal(named.source, 'magic', 'bytes beat both the header and the name')
+  assert.equal(named.mismatched, true)
+})
+
+test('attachmentName: a declared extension that agrees is left alone', () => {
+  const named = attachmentName({ name: 'shot.png', contentType: 'image/png', bytes: PNG_BYTES })
+  assert.equal(named.fileName, 'shot.png')
+  assert.equal(named.mismatched, false)
+})
+
+test('attachmentName: without magic, the content-type decides; without either, .bin', () => {
+  assert.equal(attachmentName({ name: 'a.png', contentType: 'image/webp', bytes: UNKNOWN_BYTES }).fileName, 'a.webp')
+  // Nothing identifies the bytes and nothing declares a type: `.bin`, never the
+  // name's own extension (that is the one thing a sender can get wrong on purpose).
+  const fallback = attachmentName({ name: 'a.dat', bytes: UNKNOWN_BYTES })
+  assert.equal(fallback.fileName, 'a.bin')
+  assert.equal(fallback.extension, '.bin')
+  assert.equal(fallback.source, 'fallback')
+  assert.equal(fallback.mismatched, true)
+})
+
+test('attachmentName: unsafe characters in the stem are replaced', () => {
+  const named = attachmentName({ name: 'my photo (1).png', bytes: PNG_BYTES })
+  assert.equal(named.fileName, 'my_photo__1_.png')
 })

@@ -103,6 +103,70 @@ export function credentialStopVerdict(credential) {
   return { auth: false, reason: 'credential-unreachable' }
 }
 
+/**
+ * The extension a byte signature names, or undefined when nothing matches.
+ *
+ * Feishu hands back whatever the sender uploaded, so a phone photo can arrive as
+ * WebP while the message calls it `.png`. The bytes are the authority.
+ * @param {Buffer} bytes the first handful of bytes is enough.
+ * @returns {string|undefined} `.png` / `.jpg` / `.gif` / `.webp`
+ */
+export function sniffExtension(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 4) return undefined
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return '.png'
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return '.jpg'
+  const head = bytes.subarray(0, 6).toString('latin1')
+  if (head.startsWith('GIF8')) return '.gif'
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString('latin1') === 'RIFF' && bytes.subarray(8, 12).toString('latin1') === 'WEBP') return '.webp'
+  if (bytes.length >= 4 && bytes.subarray(0, 4).toString('latin1') === '%PDF') return '.pdf'
+  if (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) return '.zip'
+  return undefined
+}
+
+/** Map a `content-type` header to an extension, when it names one we know. */
+export function extensionForContentType(contentType) {
+  const value = String(contentType ?? '').toLowerCase()
+  if (value === '') return undefined
+  if (value.includes('image/png')) return '.png'
+  if (value.includes('image/jpeg') || value.includes('image/jpg')) return '.jpg'
+  if (value.includes('image/gif')) return '.gif'
+  if (value.includes('image/webp')) return '.webp'
+  if (value.includes('application/pdf')) return '.pdf'
+  if (value.includes('application/zip')) return '.zip'
+  return undefined
+}
+
+/**
+ * The name an attachment should be written under.
+ *
+ * Priority: magic bytes, then `content-type`, then whatever the message called
+ * it, then `.bin`. A declared extension that disagrees with the bytes is
+ * reported so the mismatch is visible in the log rather than in a downstream
+ * tool that refuses the file.
+ *
+ * @param {{name?: string, contentType?: string, bytes?: Buffer}} input
+ * @returns {{fileName: string, extension: string, source: string, declared: string, mismatched: boolean}}
+ */
+export function attachmentName({ name, contentType, bytes } = {}) {
+  const raw = String(name ?? 'file')
+  const declared = path.extname(raw).toLowerCase()
+  const byMagic = sniffExtension(bytes)
+  const byHeader = extensionForContentType(contentType)
+  // Magic bytes first (a body that says image/png but starts with RIFF….WEBP is a
+  // WebP), then the content-type, then `.bin`. The name the message carried is
+  // never trusted for the extension — it is only reported when it disagreed.
+  const source = byMagic !== undefined ? 'magic' : byHeader !== undefined ? 'content-type' : 'fallback'
+  const extension = byMagic ?? byHeader ?? '.bin'
+  const stem = path.basename(raw, path.extname(raw)).replace(/[^\w.-]/g, '_') || 'file'
+  return {
+    fileName: `${stem}${extension}`,
+    extension,
+    source,
+    declared: declared === '' ? '(none)' : declared,
+    mismatched: declared !== '' && declared !== extension,
+  }
+}
+
 /** Refuse anything that is not one of the three documented acknowledgement emojis. */
 export function assertAckEmoji(emoji) {
   if (!isAckEmoji(emoji)) {
@@ -286,6 +350,8 @@ export function normalizeCardAction(data) {
 /** The in-memory client. */
 function createMockClient({ dir, log }) {
   const state = { chats: [], messages: [], nextChat: 1, nextMessage: 1 }
+  // Test-only: what the next download hands back (bytes + declared content-type).
+  const resource = { bytes: undefined, contentType: undefined }
   const listeners = { onMessage: null, onCardAction: null }
   fs.mkdirSync(dir, { recursive: true })
 
@@ -371,13 +437,16 @@ function createMockClient({ dir, log }) {
      * live run then handed an IncomingMessage to `writeFileSync`.
      */
     async downloadResource({ messageId, fileKey, type, name }) {
-      const body = Buffer.from(`mock-resource:${fileKey}:${type}`, 'utf8')
+      const body = resource.bytes ?? Buffer.from(`mock-resource:${fileKey}:${type}`, 'utf8')
       record('downloadResource', { messageId, fileKey, type, bytes: body.length })
       // Two chunks, so a consumer that forgets to concatenate gets caught.
       const half = Math.max(1, Math.floor(body.length / 2))
       const stream = Readable.from([body.subarray(0, half), body.subarray(half)])
-      stream.headers = { 'content-length': String(body.length) }
-      return { stream, name }
+      stream.headers = {
+        'content-length': String(body.length),
+        ...(resource.contentType === undefined ? {} : { 'content-type': resource.contentType }),
+      }
+      return { stream, name, contentType: stream.headers['content-type'], declaredBytes: body.length }
     },
     async sendFile(chatId, filePath, name) {
       const messageId = `om_mock_${state.nextMessage++}`
@@ -398,6 +467,7 @@ function createMockClient({ dir, log }) {
     dump() { return state },
   }
   client.__setListeners = (next) => Object.assign(listeners, next)
+  client.__setResource = (next) => Object.assign(resource, next)
   return client
 }
 
@@ -542,7 +612,9 @@ function createRealClient({ appId, appSecret, log, __base }) {
       // IncomingMessage" in front of the user: the caller wrote a stream to disk.
       const stream = await response.getReadableStream()
       const declared = Number(stream?.headers?.['content-length'] ?? Number.NaN)
-      return { stream, name, declaredBytes: Number.isFinite(declared) ? declared : undefined }
+      // The body's own declaration; only consulted after the magic bytes fail.
+      const contentType = stream?.headers?.['content-type']
+      return { stream, name, contentType, declaredBytes: Number.isFinite(declared) ? declared : undefined }
     },
     async sendFile(chatId, filePath) {
       const upload = await base.im.v1.file.create({ data: { file_type: 'stream', file_name: path.basename(filePath), file: fs.createReadStream(filePath) } })

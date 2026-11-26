@@ -22,7 +22,7 @@ import { files } from '../lib/paths.js'
 import { progressCard, questionCard, noticeCard, resultCards, gistOf, serialize, splitForText, truncateBytes, TEXT_BYTE_LIMIT } from '../lib/cards.js'
 import { ChatRateLimiter } from '../lib/ratelimit.js'
 import { parseInbound, parseAnswerText, applyClick } from '../lib/commands.js'
-import { createFeishu, credentialStopVerdict, chatAliveVerdict, feishuErrorCode, resourceBuffer, normalizeInbound, normalizeCardAction } from './feishu.mjs'
+import { createFeishu, credentialStopVerdict, chatAliveVerdict, feishuErrorCode, resourceBuffer, attachmentName, normalizeInbound, normalizeCardAction } from './feishu.mjs'
 import { receiptFor } from '../lib/receipt.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -538,10 +538,16 @@ class Relay {
     const buffer = await resourceBuffer(result, { log, messageId: event.messageId, type: resource.type })
     const dir = files().inbox
     fs.mkdirSync(dir, { recursive: true })
-    const safeName = String(resource.name ?? 'file').replace(/[^\w.-]/g, '_')
-    const target = path.join(dir, `${event.messageId}_${safeName}`)
+    // The extension comes from the BYTES, never from the name the message carried:
+    // phones hand over WebP while the message says .png, and a downstream tool that
+    // trusts the extension then refuses the file.
+    const named = attachmentName({ name: resource.name, contentType: result?.contentType, bytes: buffer })
+    if (named.mismatched) {
+      log('extension-mismatch', { messageId: event.messageId, declared: named.declared, actual: named.extension, source: named.source })
+    }
+    const target = path.join(dir, `${event.messageId}_${named.fileName}`)
     fs.writeFileSync(target, buffer)
-    log('resource-downloaded', { messageId: event.messageId, type: resource.type, bytes: buffer.length })
+    log('resource-downloaded', { messageId: event.messageId, type: resource.type, bytes: buffer.length, extension: named.extension, from: named.source })
     return { path: target }
   }
 

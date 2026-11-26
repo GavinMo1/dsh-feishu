@@ -14,6 +14,7 @@ import { Readable } from 'node:stream'
 process.env.FEISHU_BRIDGE_STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-relay-state-'))
 
 import { Relay } from '../bridge/relay.mjs'
+import { createFeishu } from '../bridge/feishu.mjs'
 import { ACK } from '../lib/receipt.js'
 import { files } from '../lib/paths.js'
 
@@ -439,4 +440,56 @@ test('rename: a 70-character name is trimmed to Feishu’s 60', async () => {
   await relay.commandRename('x'.repeat(70), renameEvent())
   assert.equal(renamed[0].length, 60)
   assert.equal(channel.requests.find((r) => r.method === 'renameBinding').params.name.length, 60)
+})
+
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00])
+const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+const WEBP = Buffer.concat([Buffer.from('RIFF', 'latin1'), Buffer.from([0x24, 0, 0, 0]), Buffer.from('WEBPVP8 ', 'latin1')])
+const UNKNOWN = Buffer.from('not an image at all', 'utf8')
+
+test('attachments: PNG / JPEG / WebP / unknown bytes each land with the right extension', async () => {
+  const mockDir = path.join(files().root, 'mock')
+  const client = createFeishu({ mode: 'mock', mockDir })
+  const { relay } = makeRelay({ feishu: client })
+  const cases = [
+    [PNG, '.png'],
+    [JPEG, '.jpg'],
+    [WEBP, '.webp'],
+    [UNKNOWN, '.bin'],
+  ]
+  for (const [bytes, extension] of cases) {
+    // The message always calls it image.png — the bytes decide.
+    client.__setResource({ bytes, contentType: undefined })
+    const saved = await relay.downloadAttachment(event({ messageId: `om_${extension.slice(1)}` }), { fileKey: 'k', type: 'image', name: 'image.png' })
+    assert.ok(saved.path.endsWith(extension), `${extension}: got ${saved.path}`)
+    assert.deepEqual(fs.readFileSync(saved.path), bytes, 'and the bytes are untouched')
+  }
+})
+
+test('attachments: magic bytes beat a content-type that disagrees', async () => {
+  const mockDir = path.join(files().root, 'mock')
+  const client = createFeishu({ mode: 'mock', mockDir })
+  const { relay } = makeRelay({ feishu: client })
+  client.__setResource({ bytes: WEBP, contentType: 'image/png' })
+  const saved = await relay.downloadAttachment(event({ messageId: 'om_conflict' }), { fileKey: 'k', type: 'image', name: 'image.png' })
+  assert.ok(saved.path.endsWith('.webp'), 'the bytes win over the declaration')
+})
+
+test('attachments: a declared extension that disagrees is logged as extension-mismatch', async () => {
+  const mockDir = path.join(files().root, 'mock')
+  const client = createFeishu({ mode: 'mock', mockDir })
+  const { relay } = makeRelay({ feishu: client })
+  client.__setResource({ bytes: WEBP, contentType: undefined })
+  const written = []
+  const original = process.stderr.write
+  process.stderr.write = (chunk) => { written.push(String(chunk)); return true }
+  try {
+    await relay.downloadAttachment(event({ messageId: 'om_mismatch' }), { fileKey: 'k', type: 'image', name: 'photo.png' })
+  } finally {
+    process.stderr.write = original
+  }
+  const line = written.find((text) => text.includes('"event":"extension-mismatch"'))
+  assert.ok(line !== undefined, 'the mismatch is visible in the log')
+  assert.match(line, /"declared":"\.png"/)
+  assert.match(line, /"actual":"\.webp"/)
 })

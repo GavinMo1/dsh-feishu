@@ -178,10 +178,12 @@ class Bridge {
       this.channel?.notify('notice', {
         sessionId,
         chatId: row.chatId,
-        text: `桥已上线（pid ${process.pid}，${new Date().toLocaleTimeString('zh-CN', { hour12: false })}）。在这个群发消息就是给「${row.name ?? sessionId}」下指令。`,
+        // A row exists in the table, so this chat was bound before this process
+        // started: the honest word for what just happened is "restarted".
+        text: greetingText({ bound: true, name: row.name ?? sessionId, version: bridgeVersion() }),
       })
     }
-    log('announced', { chats: rows.length })
+    log('announced', { chats: rows.length, version: bridgeVersion() })
   }
 
   onChildExit(code, signal) {
@@ -706,6 +708,40 @@ function inboxText(message) {
   return parts.join('')
 }
 
+let cachedVersion
+
+/**
+ * The version this plugin is actually running, read from its own package.json.
+ *
+ * Written next to the greeting so "which build am I talking to?" has an answer in
+ * the chat — hard-coding it here would be the first thing to go stale.
+ */
+export function bridgeVersion() {
+  if (cachedVersion !== undefined) return cachedVersion
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(HERE, 'package.json'), 'utf8'))
+    cachedVersion = typeof pkg.version === 'string' && pkg.version !== '' ? pkg.version : '未知'
+  } catch {
+    cachedVersion = '未知'
+  }
+  return cachedVersion
+}
+
+/**
+ * The startup / binding greeting.
+ *
+ * A bound row means this process started on top of an existing binding — the
+ * chat has been here before, so the honest word is "restarted", not "online".
+ * @param {{bound: boolean, name: string, version?: string}} input
+ */
+export function greetingText({ bound, name, version = bridgeVersion() }) {
+  const who = `「${name}」`
+  if (bound === true) {
+    return `桥已重启 · feishu-bridge ${version} · 接的是会话${who}。接着发指令就行，/help 看命令。`
+  }
+  return `桥已上线。这个群接的是会话${who}，直接发指令即可；/help 看命令。`
+}
+
 function codeOf(error) {
   if (error === null || error === undefined) return 'gateway/internal'
   if (typeof error === 'string') return error
@@ -750,4 +786,4 @@ export function apply(ctx) {
 }
 
 /** Internals exposed for tests only: no production path imports this. */
-export const __test = { Bridge, codeOf, lockName, AGENT_ERROR_TEXT }
+export const __test = { Bridge, codeOf, lockName, AGENT_ERROR_TEXT, bridgeVersion, greetingText }

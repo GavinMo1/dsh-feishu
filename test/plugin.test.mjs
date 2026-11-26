@@ -15,7 +15,7 @@ process.env.FEISHU_BRIDGE_STATE = root
 process.env.FEISHU_BRIDGE_LLM_MODULE = ''
 
 const { __test } = await import('../index.js')
-const { Bridge, codeOf, AGENT_ERROR_TEXT } = __test
+const { Bridge, codeOf, AGENT_ERROR_TEXT, bridgeVersion, greetingText } = __test
 
 const CONFIG = {
   app_id: 'cli_test',
@@ -451,7 +451,7 @@ test('announce: one hello per bound chat, and never twice', async () => {
   await bridge.announce()
   const hellos = sent.filter((item) => item.name === 'notice')
   assert.equal(hellos.length, 2)
-  assert.match(hellos[0].data.text, /桥已上线/)
+  assert.match(hellos[0].data.text, /桥已重启/)
   assert.match(hellos[0].data.text, /DSH · A/)
 })
 
@@ -492,4 +492,35 @@ test('bindings: renaming updates the card model so the next patch carries the ne
   assert.equal(result.ok, true)
   assert.equal(model.sessionName, 'DSH · 新名', 'snapshot() reads this field, so the next patch is renamed')
   assert.equal(bridge.groups.entryForSession('sess-a').name, 'DSH · 新名')
+})
+
+test('greeting: a bound chat is told the bridge restarted, with the running version', () => {
+  const version = bridgeVersion()
+  assert.match(version, /^\d+\.\d+\.\d+/, 'the version comes from package.json')
+  const text = greetingText({ bound: true, name: '统筹', version })
+  assert.match(text, /桥已重启/)
+  assert.ok(text.includes(version), 'the chat says which build it is talking to')
+  assert.match(text, /接的是会话「统筹」/)
+  assert.doesNotMatch(greetingText({ bound: false, name: '统筹', version }), /已重启/, 'a fresh binding is not a restart')
+})
+
+test('announce: one greeting per bound chat, none for a dead one', async () => {
+  const ctx = fakeCtx()
+  const bridge = makeBridge(ctx)
+  bridge.groups.bind('sess-live', 'oc_live', 'DSH · 统筹')
+  bridge.groups.bind('sess-dead', 'oc_dead', 'DSH · 旧的')
+  bridge.groups.setState('sess-dead', 'dead')
+  const sent = []
+  bridge.channel = {
+    request: async () => ({ ok: true }),
+    notify: (name, data) => sent.push({ name, data }),
+  }
+  await bridge.announce()
+  assert.equal(sent.length, 1, 'a dead chat is not greeted')
+  assert.equal(sent[0].data.chatId, 'oc_live')
+  assert.match(sent[0].data.text, /桥已重启/)
+  assert.ok(sent[0].data.text.includes(bridgeVersion()))
+  // Twice in one process would be spam; `greeted` must hold.
+  await bridge.announce()
+  assert.equal(sent.length, 1)
 })
