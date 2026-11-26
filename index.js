@@ -31,7 +31,7 @@ import { ABSENT, CORRUPT, RECOVERED, readState, writeState } from './lib/jsonsto
 import { buildAllowedRoots, buildDeniedRoots, checkSendable, denialMessage } from './lib/fileguard.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
-export const name = 'feishu-bridge'
+export const name = 'dsh-feishu'
 export const inject = ['agents', 'sessions', 'sessionController']
 
 /** Exit codes the relay uses for conditions a restart cannot fix. */
@@ -811,23 +811,32 @@ function inboxText(message) {
   return parts.join('')
 }
 
-let cachedVersion
+let cachedIdentity
 
 /**
- * The version this plugin is actually running, read from its own package.json.
+ * The name and version this plugin is actually running, read from its own
+ * package.json.
  *
- * Written next to the greeting so "which build am I talking to?" has an answer in
- * the chat — hard-coding it here would be the first thing to go stale.
+ * Both are written into the greeting so "which build am I talking to?" has an
+ * answer in the chat. Reading the name from the manifest is the point: a rename
+ * that leaves a string literal behind is exactly the bug this avoids.
  */
-export function bridgeVersion() {
-  if (cachedVersion !== undefined) return cachedVersion
+export function bridgeIdentity() {
+  if (cachedIdentity !== undefined) return cachedIdentity
+  let name = 'dsh-feishu'
+  let version = '未知'
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(HERE, 'package.json'), 'utf8'))
-    cachedVersion = typeof pkg.version === 'string' && pkg.version !== '' ? pkg.version : '未知'
-  } catch {
-    cachedVersion = '未知'
-  }
-  return cachedVersion
+    if (typeof pkg.name === 'string' && pkg.name !== '') name = pkg.name
+    if (typeof pkg.version === 'string' && pkg.version !== '') version = pkg.version
+  } catch { /* keep the defaults */ }
+  cachedIdentity = { name, version }
+  return cachedIdentity
+}
+
+/** The version alone, for log lines that already say which side they are on. */
+export function bridgeVersion() {
+  return bridgeIdentity().version
 }
 
 /**
@@ -835,12 +844,12 @@ export function bridgeVersion() {
  *
  * A bound row means this process started on top of an existing binding — the
  * chat has been here before, so the honest word is "restarted", not "online".
- * @param {{bound: boolean, name: string, version?: string}} input
+ * @param {{bound: boolean, name: string, packageName?: string, version?: string}} input
  */
-export function greetingText({ bound, name, version = bridgeVersion() }) {
+export function greetingText({ bound, name, packageName = bridgeIdentity().name, version = bridgeIdentity().version }) {
   const who = `「${name}」`
   if (bound === true) {
-    return `桥已重启 · feishu-bridge ${version} · 接的是会话${who}。接着发指令就行，/help 看命令。`
+    return `桥已重启 · ${packageName} ${version} · 接的是会话${who}。接着发指令就行，/help 看命令。`
   }
   return `桥已上线。这个群接的是会话${who}，直接发指令即可；/help 看命令。`
 }
@@ -898,4 +907,4 @@ export function apply(ctx) {
 }
 
 /** Internals exposed for tests only: no production path imports this. */
-export const __test = { Bridge, codeOf, lockName, AGENT_ERROR_TEXT, bridgeVersion, greetingText, migrateState }
+export const __test = { Bridge, codeOf, lockName, AGENT_ERROR_TEXT, bridgeVersion, bridgeIdentity, greetingText, migrateState }

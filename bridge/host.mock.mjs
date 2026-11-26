@@ -66,7 +66,7 @@ async function askQuestion(payload) {
   const questions = payload.questions ?? [{
     id: 'q1',
     question: payload.text ?? '走哪条路？',
-    options: [{ label: '改现有代码', description: '在 feishu-bridge 里改' }, { label: '新写一个' }],
+    options: [{ label: '改现有代码', description: '在 dsh-feishu 里改' }, { label: '新写一个' }],
     multiSelect: payload.multiSelect === true,
   }]
   pendingQuestions.set(rid, { sessionId, questions })

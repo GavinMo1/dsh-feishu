@@ -204,3 +204,9 @@ node test/smoke.mjs        (FEISHU_BRIDGE_STATE=<temp>)
 - **整卡重建**：答完整张卡被 `noticeCard` 覆盖成「已允许一次」/「已取消」；超时覆盖成「超时未答，已按取消处理」。复用 `questions` 那套 `pending`/patch 机制，没有第二套状态。
 - `auto_allow_approval: false` 仍表示「桥不接管，交给宿主其它 answerer」。
 - 测试：插件侧 6 条（未绑定/dead/无通道 → cancelled、opt-out 交回 next、卡片载荷含工具与参数、超时 → cancelled + closed 事件），relay 侧 6 条（卡片两按钮与文案、点允许、点取消、文字 1/2、超时通知、无群可发时立即取消）。
+
+### 0.2.2 —— 问候里的旧名字（2026-11-26）
+
+- 0.2.0 改名漏了一处：重启问候硬编码 `feishu-bridge 0.2.1`。现在**名字和版本都从本插件 `package.json` 读**（`bridgeIdentity()`，一次读取缓存），`greetingText()` 用 `packageName` 入参，测试钉住「含 manifest 的 name 与 version，且不含字面量 `feishu-bridge`」。
+- `export const name` 从 `'feishu-bridge'` 改成 `'dsh-feishu'`，与包名对齐；`cordis.patch.yml` 的 **`id: feishu-bridge` 不动**（改 id 会在 profile 里留孤儿条目）。
+- 顺手把 mock 宿主的示例文案里那处 `feishu-bridge` 也改了；`lib.test.mjs` 里临时目录前缀那种测试产物名字留着（不可见、不影响任何断言）。

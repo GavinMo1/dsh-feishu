@@ -15,7 +15,7 @@ process.env.FEISHU_BRIDGE_STATE = root
 process.env.FEISHU_BRIDGE_LLM_MODULE = ''
 
 const { __test } = await import('../index.js')
-const { Bridge, codeOf, AGENT_ERROR_TEXT, bridgeVersion, greetingText } = __test
+const { Bridge, codeOf, AGENT_ERROR_TEXT, bridgeVersion, bridgeIdentity, greetingText } = __test
 
 const CONFIG = {
   app_id: 'cli_test',
@@ -590,4 +590,17 @@ test('approval: silence settles as cancelled, and the group is told why', async 
   const closed = events.find((item) => item.name === 'approval/closed')
   assert.ok(closed !== undefined)
   assert.equal(closed.data.reason, 'timeout')
+})
+
+test('greeting: the name and version come from package.json, never from a literal', async () => {
+  const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  const identity = bridgeIdentity()
+  assert.equal(identity.name, pkg.name, 'both fields are read from the manifest')
+  assert.equal(identity.version, pkg.version)
+  const text = greetingText({ bound: true, name: '统筹' })
+  assert.ok(text.includes(pkg.name), `the greeting names the package: ${text}`)
+  assert.ok(text.includes(pkg.version), `and the version: ${text}`)
+  // The rename in 0.2.0 missed this literal once; the test is here so it cannot
+  // happen again without a red.
+  assert.doesNotMatch(text, /feishu-bridge/, 'the old package name must not survive in user-facing text')
 })
