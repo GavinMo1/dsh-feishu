@@ -282,3 +282,39 @@ test('CASE question bar: handing back reports success, already-closed and failur
   const offline = { fetch: async () => { throw new Error('offline') } }
   assert.match((await requestHandback(offline, 'q1')).note, /再点一次/)
 })
+
+test('CASE question route: a handed-back question keeps its entry but disappears from the bar', async () => {
+  console.log('CASE question route: a handed-back question keeps its entry but disappears from the bar')
+  const ctx = hostCtx({ connection: ALLOW })
+  const bridge = makeBridge(ctx)
+  openQuestion(bridge, 'q1', 's1')
+  bridge.registerQuestionRoute()
+  assert.equal((await handback(bridge, { rid: 'q1' })).status, 200)
+  // The entry is RETAINED: the question still exists and a late answer must be told
+  // "handed back", not "unknown rid".
+  const kept = bridge.desk.get('q1')
+  assert.ok(kept !== undefined, 'the desk keeps a handed-back entry')
+  assert.equal(kept.state, 'handed-back')
+  // …but it is no longer waiting on the phone, so the bar must not be drawn. This is
+  // the whole visibility rule, and the reason the bar came back after a desktop answer.
+  assert.equal(bridge.desk.findForSession('s1'), undefined)
+  assert.equal((await ctx.routes.get(QUESTION_PATH).resource(get('?sessionId=s1'))).status, 404)
+  // A late answer from the phone is refused and named, not accepted.
+  assert.deepEqual(bridge.desk.resolve('q1', [{ id: 'q1', selected: ['A'] }], 'feishu'), { ok: false, code: 'closed', by: 'handed-back' })
+  // Disposing still cleans it up: nothing lingers forever.
+  assert.equal(bridge.desk.closeAll('disposed').length, 1)
+  assert.equal(bridge.desk.size, 0)
+})
+
+test('CASE question bar: the shipped client has no answer channel left', async () => {
+  console.log('CASE question bar: the shipped client has no answer channel left')
+  // A half-built channel is worse than none: it gets reconnected by the next refactor.
+  // The bar only reads, and its one write is the handback action.
+  const source = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(source, /\/answer/, 'no answer route may appear anywhere in the client')
+  assert.doesNotMatch(source, /submitAnswer|selected:|custom:/, 'and no answer payload either')
+  assert.match(source, /QUESTION_ENDPOINT\}\/handback/, 'the only write is the handback action')
+  // Every path named in a comment must exist in the host's route table.
+  assert.match(source, /GET\s+\/feishu-bridge\/question\?sessionId/)
+  assert.match(source, /POST\s+\/feishu-bridge\/question\/handback/)
+})

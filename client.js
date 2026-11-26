@@ -16,16 +16,19 @@
 // The answer is polled from one shared timer rather than one timer per row: a
 // sidebar with 40 rows must not mean 40 requests every five seconds.
 //
-// PART 2, the question panel (0.4.1). From 0.4.0 the bridge claims
+// PART 2, the question bar (0.4.3). From 0.4.0 the bridge claims
 // `user-questions/request`, so the host stops drawing the question itself — which
 // used to leave a desktop user watching a spinner while the question waited in a
-// Feishu card. This panel puts it back into `conversation.composer.dock`, directly
-// above the composer: options visible, input never covered. Whoever answers first
-// wins; the ruling lives in `lib/questiondesk.js` on the host, and this file never
-// decides for itself whether a question is still open.
+// Feishu card. The answer to that is NOT to draw the question again: the host has its
+// own dialog (cc-feishu relies on exactly that, and has no drawing code at all). So
+// this half draws one bar, and its single action gives the question back.
 //
-//   GET  /feishu-bridge/question?sessionId=…   → 200 question | 404 nothing open
-//   POST /feishu-bridge/question/:rid/answer   → 200 {ok:true} | 409 {ok:false,code,by}
+//   GET  /feishu-bridge/question?sessionId=…   → 200 {rid,count,deadline,state} | 404
+//   POST /feishu-bridge/question/handback      → 200 {ok:true} | 409 {ok:false,code}
+//
+// Both paths exist in index.js's route table (`QUESTION_PATH`, `QUESTION_HANDBACK_PATH`).
+// There is no answer route and no answer payload: a desktop answer comes out of the
+// host's own dialog, and a half-built channel would only be reconnected later.
 //
 // WHY ONE FILE: the loader serves exactly one entry script per package
 // (`/plugins/<pkg>/client.js`) and any extra file has to be named `client.<name>.js`

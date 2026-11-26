@@ -458,10 +458,14 @@ class Bridge {
       const sessionId = url.searchParams.get('sessionId') ?? ''
       const open = sessionId === '' ? undefined : this.desk.findForSession(sessionId)
       if (open === undefined) return refuse(404)
+      // state is the bar's whole visibility rule (see findForSession): only a question
+      // still waiting for the phone is returned at all, and the field says so
+      // explicitly instead of leaving the client to infer it from a rid existing.
       return new Response(JSON.stringify({
         rid: open.rid,
         count: Array.isArray(open.questions) ? open.questions.length : 0,
         deadline: open.deadline,
+        state: open.state,
       }), { status: 200, headers: { ...INDICATOR_HEADERS, ...QUESTION_MARKER } })
     }
   }
@@ -1312,9 +1316,11 @@ class Bridge {
   handbackQuestion(rid, reason) {
     const entry = this.pending.get(rid)
     if (entry === undefined) return { ok: false, code: 'closed' }
-    // Closed first, settled second: the other order lets a stale card outlive the
-    // question it belongs to.
-    this.desk.cancel(rid, CLOSED_BY.handedBack)
+    // Mark first, settled second: the other order lets a stale card outlive the
+    // question it belongs to. The desk entry is KEPT (marked handed-back), because
+    // the question is still alive on the desktop — but indForSession skips it, so
+    // the bar unmounts and cannot come back.
+    this.desk.handBack(rid)
     this.pending.delete(rid)
     this.channel?.notify('question/closed', { rid, reason: 'handed-back' })
     this.writePending()
