@@ -193,3 +193,14 @@ node test/smoke.mjs        (FEISHU_BRIDGE_STATE=<temp>)
 - **实例锁名前缀 `cc-feishu-dsh-<digest>` 故意没改**：升级窗口里若新旧两个进程用不同锁名，会各连一条长连接、把飞书事件拆成两份。锁名属于内部标识，不该跟着包名走。
 - 本机实测：真实旧目录已迁移（`migrated: true`），`groups.json` 里「统筹」那条绑定（`oc_5cf4e20a…` / `live`）在，`seen.json` 仍是 11 条，`icacls` 复核 `config.json` 只剩 `517NA\ruike:(R,W)`。
 - 测试：`a legacy directory is moved once, contents and all`、`two directories are left alone rather than merged`、`an explicit FEISHU_BRIDGE_STATE never migrates anything`。
+
+## 0.2.1 —— 审批回传（2026-11-26）
+
+`approval/request` 仍用 `prepend` 抢答（和提问同一条路），但不再硬返回 `allowed-once`，改成问人：
+
+- **卡片**：工具名 + 参数摘要（插件从 `tool/call` 事件按 `callId` 记住的预览）+ 理由 + 会话，按钮「允许一次」/「取消」，文字兜底 `1` / `2`。**不提供「始终允许」**，`allowed-once` 是唯一会放行的裁决。
+- **超时 = 取消**：`approvalTimeoutMs`（默认 120s），到点回 `cancelled` 并让群里说一句「超时未答，已按取消处理」——沉默不等于拒绝，但也不放行。信号 abort 同样走 `cancelled`。
+- **失败即关闸**：未绑定、`dead` 群、通道断开一律 `cancelled` 并记 `approval-cancelled`，不再静默放行。
+- **整卡重建**：答完整张卡被 `noticeCard` 覆盖成「已允许一次」/「已取消」；超时覆盖成「超时未答，已按取消处理」。复用 `questions` 那套 `pending`/patch 机制，没有第二套状态。
+- `auto_allow_approval: false` 仍表示「桥不接管，交给宿主其它 answerer」。
+- 测试：插件侧 6 条（未绑定/dead/无通道 → cancelled、opt-out 交回 next、卡片载荷含工具与参数、超时 → cancelled + closed 事件），relay 侧 6 条（卡片两按钮与文案、点允许、点取消、文字 1/2、超时通知、无群可发时立即取消）。

@@ -310,21 +310,16 @@ test('question: an unbound session is never claimed', async () => {
   assert.equal(nextCalls, 1)
 })
 
-test('approval: auto-allow is a deadlock guard and still declines when the relay is down', async () => {
+test('approval: nothing is auto-allowed any more — no channel means cancelled', async () => {
   const ctx = fakeCtx()
   ctx.addAgent('sess-a')
   const bridge = makeBridge(ctx)
   bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
   let nextCalls = 0
+  // 0.2.1: a deployment with no relay no longer waves the call through.
   const declined = await bridge.onApproval({ agent: ctx.agents.get('sess-a'), toolName: 'bash' }, async () => { nextCalls += 1; return 'rejected' })
-  assert.equal(declined, 'rejected')
-  assert.equal(nextCalls, 1)
-
-  // With a channel present the guard answers for itself.
-  bridge.channel = { closed: false, notify: () => {} }
-  const allowed = await bridge.onApproval({ agent: ctx.agents.get('sess-a'), toolName: 'bash' }, async () => { nextCalls += 1 })
-  assert.equal(allowed, 'allowed-once')
-  assert.equal(nextCalls, 1, 'the guard must not also call next()')
+  assert.equal(declined, 'cancelled')
+  assert.equal(nextCalls, 0, 'and it does not hand the decision back either')
 })
 
 // ------------------------------------------------------------------ card pushes
@@ -523,4 +518,76 @@ test('announce: one greeting per bound chat, none for a dead one', async () => {
   // Twice in one process would be spam; `greeted` must hold.
   await bridge.announce()
   assert.equal(sent.length, 1)
+})
+
+// --- 0.2.1: approvals ----------------------------------------------------------
+
+test('approval: an unbound or dead session is cancelled, never allowed', async () => {
+  const ctx = fakeCtx()
+  const bridge = makeBridge(ctx)
+  bridge.channel = { closed: false, notify: () => {}, request: async () => ({ ok: true }), onDown: () => {} }
+  ctx.addAgent('sess-a')
+  // No binding at all.
+  assert.equal(await bridge.onApproval({ agent: { session: { id: 'sess-a' } }, toolName: 'pwsh' }, () => 'next'), 'cancelled')
+  // Bound, but the chat is dead: the whole point of DEAD.
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  bridge.groups.setState('sess-a', 'dead')
+  assert.equal(await bridge.onApproval({ agent: { session: { id: 'sess-a' } }, toolName: 'pwsh' }, () => 'next'), 'cancelled')
+})
+
+test('approval: no channel means no asking, and no silent allow', async () => {
+  const ctx = fakeCtx()
+  const bridge = makeBridge(ctx)
+  ctx.addAgent('sess-a')
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  bridge.channel = undefined
+  assert.equal(await bridge.onApproval({ agent: { session: { id: 'sess-a' } }, toolName: 'pwsh' }, () => 'next'), 'cancelled')
+})
+
+test('approval: auto_allow_approval === false hands the decision back to the host', async () => {
+  const ctx = fakeCtx()
+  const bridge = makeBridge(ctx, { config: { auto_allow_approval: false } })
+  ctx.addAgent('sess-a')
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  let nextCalled = false
+  const outcome = await bridge.onApproval({ agent: { session: { id: 'sess-a' } }, toolName: 'pwsh' }, () => { nextCalled = true; return 'host' })
+  assert.equal(nextCalled, true)
+  assert.equal(outcome, 'host')
+})
+
+test('approval: the card carries the tool and its argument preview, and a button allows once', async () => {
+  const ctx = fakeCtx()
+  const bridge = makeBridge(ctx)
+  ctx.addAgent('sess-a')
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  const events = []
+  bridge.channel = { closed: false, notify: (name, data) => events.push({ name, data }), request: async () => ({ ok: true }), onDown: () => {} }
+  // The plugin remembers what a call is about to do, keyed by callId.
+  bridge.callPreviews.set('sess-a:call_9', 'rm -rf build')
+  const running = bridge.onApproval({ agent: { session: { id: 'sess-a' } }, toolName: 'pwsh', callId: 'call_9', reason: '清理构建目录' }, () => 'next')
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  const asked = events.find((item) => item.name === 'approval/request')
+  assert.ok(asked !== undefined, 'the question went to the relay')
+  assert.equal(asked.data.toolName, 'pwsh')
+  assert.equal(asked.data.argsPreview, 'rm -rf build')
+  assert.equal(asked.data.reason, '清理构建目录')
+  assert.equal(asked.data.chatId, 'oc_1')
+  // Answering through the channel handler the relay calls.
+  const rid = asked.data.rid
+  assert.deepEqual(bridge.handlers().answerApproval({ rid, outcome: 'allowed-once' }), { ok: true })
+  assert.equal(await running, 'allowed-once')
+})
+
+test('approval: silence settles as cancelled, and the group is told why', async () => {
+  const ctx = fakeCtx()
+  const bridge = makeBridge(ctx, { config: { approvalTimeoutMs: 30 } })
+  ctx.addAgent('sess-a')
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  const events = []
+  bridge.channel = { closed: false, notify: (name, data) => events.push({ name, data }), request: async () => ({ ok: true }), onDown: () => {} }
+  const outcome = await bridge.onApproval({ agent: { session: { id: 'sess-a' } }, toolName: 'pwsh' }, () => 'next')
+  assert.equal(outcome, 'cancelled', 'a timeout is a cancellation, not a refusal')
+  const closed = events.find((item) => item.name === 'approval/closed')
+  assert.ok(closed !== undefined)
+  assert.equal(closed.data.reason, 'timeout')
 })

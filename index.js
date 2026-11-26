@@ -37,6 +37,9 @@ export const inject = ['agents', 'sessions', 'sessionController']
 /** Exit codes the relay uses for conditions a restart cannot fix. */
 const NON_RETRYABLE_EXITS = new Set([0, 2, 3])
 
+/** How long an approval card waits before the silence is taken as "cancelled". */
+const APPROVAL_TIMEOUT_MS = 120_000
+
 /** The five `resolveAgent` failure codes, each with a sentence a human can act on. */
 const AGENT_ERROR_TEXT = {
   'session/not-found': '这个会话不存在了。',
@@ -98,6 +101,8 @@ class Bridge {
     this.state = files()
     this.groups = new GroupsStore(this.state.groups)
     this.cards = new Map()
+    // `${sessionId}:${callId}` -> a one-line preview of that call's arguments.
+    this.callPreviews = new Map()
     this.pending = new Map()
     this.seq = 0
     this.child = undefined
@@ -289,19 +294,84 @@ class Bridge {
     return outcome
   }
 
-  /** A deadlock guard, not a permission policy. Logged to the group on every use. */
+  /**
+   * Ask the phone, and treat silence as CANCELLATION, never as a refusal.
+   *
+   * Same stance as the question answerer above ("a cancelled question is not a
+   * refusal"): a timeout means the decision never happened. The agent stops
+   * instead of carrying on with a permission nobody granted — and the group is
+   * told the silence is why. An unbound session, a DEAD chat and a closed channel
+   * all take the same road: failing closed is the reason to have an answerer.
+   */
   async onApproval(request, next) {
     if (this.config.auto_allow_approval === false) return next()
-    if (this.channel === undefined || this.channel.closed) return next()
     const sessionId = request.agent?.session?.id
     const binding = sessionId === undefined ? undefined : this.groups.entryForSession(sessionId)
-    if (binding !== undefined) {
-      this.channel.notify('approval/autoallowed', {
-        sessionId, chatId: binding.chatId, toolName: request.toolName, reason: request.reason,
-      })
+    if (this.channel === undefined || this.channel.closed) {
+      log('approval-cancelled', { sessionId, tool: request.toolName, reason: 'no-channel' })
+      return 'cancelled'
     }
-    log('approval-auto-allowed', { sessionId, tool: request.toolName })
-    return 'allowed-once'
+    if (binding === undefined || binding.state === DEAD) {
+      log('approval-cancelled', { sessionId, tool: request.toolName, reason: binding === undefined ? 'unbound' : 'dead-chat' })
+      return 'cancelled'
+    }
+
+    const rid = `a${++this.seq}`
+    // The wait is readable from config only so a test can shorten it; the shipped
+    // default is the constant above.
+    const timeoutMs = Number.isFinite(this.config.approvalTimeoutMs) ? this.config.approvalTimeoutMs : APPROVAL_TIMEOUT_MS
+    const callId = typeof request.callId === 'string' ? request.callId : undefined
+    let settle
+    const answered = new Promise((resolve) => { settle = resolve })
+    this.pending.set(rid, { resolve: settle, sessionId, kind: 'approval' })
+    const down = new Promise((resolve) => {
+      this.channel.onDown(() => resolve(PEER_DOWN))
+    })
+    const timer = setTimeout(() => {
+      if (!this.pending.has(rid)) return
+      this.pending.delete(rid)
+      // Tell the group why nothing happened: the user's silence, not the agent's
+      // failure, is what ended this.
+      this.channel?.notify('approval/closed', { rid, sessionId, reason: 'timeout' })
+      this.writePending()
+      settle({ outcome: 'cancelled', timedOut: true })
+    }, timeoutMs)
+    request.signal?.addEventListener('abort', () => {
+      if (!this.pending.has(rid)) return
+      this.pending.delete(rid)
+      clearTimeout(timer)
+      this.channel?.notify('approval/closed', { rid, sessionId, reason: 'aborted' })
+      settle({ outcome: 'cancelled', aborted: true })
+    }, { once: true })
+
+    this.writePending()
+    this.channel.notify('approval/request', {
+      rid,
+      sessionId,
+      chatId: binding.chatId,
+      sessionName: binding.name ?? sessionId,
+      toolName: request.toolName,
+      reason: request.reason ?? request.displayReason?.['zh-CN'] ?? '',
+      callId,
+      argsPreview: callId === undefined ? '' : (this.callPreviews.get(`${sessionId}:${callId}`) ?? ''),
+      timeoutMs,
+    })
+    log('approval-asked', { rid, sessionId, tool: request.toolName })
+
+    const outcome = await Promise.race([answered, down])
+    clearTimeout(timer)
+    this.pending.delete(rid)
+    this.writePending()
+    if (outcome === PEER_DOWN) {
+      log('approval-cancelled', { rid, reason: 'peer-down' })
+      return 'cancelled'
+    }
+    // 'allowed-once' is the only thing that may open the gate here. The host also
+    // knows 'allowed-always', and this bridge deliberately never answers it: one
+    // click must not become a standing permission.
+    const granted = outcome?.outcome === 'allowed-once'
+    log('approval-answered', { rid, outcome: granted ? 'allowed-once' : 'cancelled', timedOut: outcome?.timedOut === true })
+    return granted ? 'allowed-once' : 'cancelled'
   }
 
   /**
@@ -397,6 +467,13 @@ class Bridge {
     // `present` is both a card line and the agent's way of handing files over, so
     // it is inspected before the model folds the event in.
     if (event.type === 'tool/call' && event.data?.name === 'present') this.forwardPresentedFiles(sessionId, binding, event.data)
+    // Remember what each call is about to do: an approval arrives carrying a callId
+    // and nothing else, and "允许一次" without the command on screen is a blind click.
+    if (event.type === 'tool/call' && typeof event.data?.callId === 'string') {
+      const preview = toolArgsPreview(event.data?.arguments)
+      if (preview !== '') this.callPreviews.set(`${sessionId}:${event.data.callId}`, preview)
+      while (this.callPreviews.size > 200) this.callPreviews.delete(this.callPreviews.keys().next().value)
+    }
     const update = model.apply(event)
     if (update === null) return
     this.channel.notify('card/update', { sessionId, chatId: binding.chatId, card: update.card, final: update.final })
@@ -444,6 +521,7 @@ class Bridge {
       cancel: ({ sessionId }) => this.cancelTurn(sessionId),
       steer: ({ sessionId, text }) => this.steer(sessionId, text),
       answerQuestion: ({ rid, answers }) => this.answerQuestion(rid, answers),
+      answerApproval: ({ rid, outcome }) => this.answerApproval(rid, outcome),
     }
   }
 
@@ -581,6 +659,16 @@ class Bridge {
     return { ok: true }
   }
 
+  answerApproval(rid, outcome) {
+    const entry = this.pending.get(rid)
+    if (entry === undefined) return { ok: false, error: 'unknown-rid' }
+    this.pending.delete(rid)
+    // Only an explicit allow opens the gate; anything else settles as cancelled.
+    entry.resolve({ outcome: outcome === 'allowed-once' ? 'allowed-once' : 'cancelled' })
+    log('approval-answered', { rid, outcome: outcome === 'allowed-once' ? 'allowed-once' : 'cancelled' })
+    this.writePending()
+    return { ok: true }
+  }
   answerQuestion(rid, answers) {
     const entry = this.pending.get(rid)
     if (entry === undefined) return { ok: false, error: 'unknown-rid' }
@@ -692,6 +780,21 @@ class Bridge {
       writeState(this.state.pending, { version: 1, pending: [] })
     } catch { /* ignore */ }
   }
+}
+
+/** A one-line look at what a tool call is about to do, for the approval card. */
+function toolArgsPreview(raw) {
+  if (typeof raw !== 'string' || raw === '') return ''
+  let value
+  try {
+    value = JSON.parse(raw)
+  } catch {
+    return raw.slice(0, 120)
+  }
+  const first = value?.command ?? value?.file_path ?? value?.path ?? value?.description ?? value?.query ?? value?.url
+  if (typeof first === 'string') return first.replace(/\s+/g, ' ').slice(0, 120)
+  const keys = Object.keys(value ?? {})
+  return keys.length === 0 ? '' : keys.slice(0, 4).join(', ')
 }
 
 /** The visible text of one queued inbox message: a plain string, or its text blocks. */

@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url'
 import { createReader, encode } from '../lib/ndjson.js'
 import { SeenStore } from '../lib/seen.js'
 import { files } from '../lib/paths.js'
-import { progressCard, questionCard, noticeCard, resultCards, gistOf, serialize, splitForText, truncateBytes, TEXT_BYTE_LIMIT } from '../lib/cards.js'
+import { progressCard, questionCard, approvalCard, noticeCard, resultCards, gistOf, serialize, splitForText, truncateBytes, TEXT_BYTE_LIMIT } from '../lib/cards.js'
 import { ChatRateLimiter } from '../lib/ratelimit.js'
 import { parseInbound, parseAnswerText, applyClick } from '../lib/commands.js'
 import { createFeishu, credentialStopVerdict, chatAliveVerdict, feishuErrorCode, resourceBuffer, attachmentName, normalizeInbound, normalizeCardAction } from './feishu.mjs'
@@ -202,6 +202,8 @@ class Relay {
     this.cards = new Map()
     // rid -> { sessionId, questions, chatId, messageId, clicks, settle }
     this.questions = new Map()
+    // rid -> { sessionId, chatId, messageId, toolName, answered } for pending approvals
+    this.approvals = new Map()
     // chatId -> last timestamp a non-routing hint was sent (one per 10 minutes)
     this.hints = new Map()
     this.usage = { calls: 0 }
@@ -350,6 +352,8 @@ class Relay {
     else if (name === 'result') void this.sendResult(data)
     else if (name === 'notice') void this.sendNotice(data)
     else if (name === 'question/request') void this.openQuestion(data)
+    else if (name === 'approval/request') void this.openApproval(data)
+    else if (name === 'approval/closed') void this.closeApproval(data)
     else if (name === 'approval/autoallowed') void this.traceApproval(data)
     else if (name === 'question/closed') void this.closeQuestion(data)
     else if (name === 'card/resume') void this.resumeCard(data)
@@ -911,8 +915,111 @@ class Relay {
     }
   }
 
+  // ---- approvals
+
+  /**
+   * Put one approval request on screen as a card with exactly two answers.
+   *
+   * The card carries what is being asked (tool + a preview of its arguments),
+   * because "允许一次" with nothing on screen is a blind tap.
+   */
+  async openApproval({ rid, sessionId, chatId, sessionName, toolName, reason, callId, argsPreview, timeoutMs }) {
+    const target = chatId ?? this.cards.get(sessionId)?.chatId
+    if (target === undefined) {
+      log('approval-no-chat', { rid, sessionId })
+      // Nothing to show it on: answer the host straight away (there is no card to
+      // settle) rather than leaving the agent waiting for a human who will never
+      // see the question.
+      try {
+        await this.channel.request('answerApproval', { rid, outcome: 'cancelled' })
+        log('approval-settled', { rid, outcome: 'cancelled', reason: 'no-chat' })
+      } catch (error) {
+        log('approval-settle-failed', { rid, detail: String(error && error.message) })
+      }
+      return
+    }
+    const card = approvalCard({ rid, sessionName, toolName, reason, callId, argsPreview, timeoutMs })
+    const sent = await this.feishu.sendCard(target, card)
+    this.count('sendCard')
+    this.approvals.set(rid, { sessionId, chatId: target, messageId: sent.messageId, toolName, answered: false })
+    log('approval-opened', { rid, sessionId, tool: toolName, messageId: sent.messageId })
+  }
+
+  /**
+   * Send one answer back to the host and retire the card.
+   *
+   * Only `allowed-once` is ever sent as an allow; everything else (timeout, dead
+   * chat, a click on "取消") settles as `cancelled`.
+   */
+  async settleApproval(rid, outcome, extra = {}) {
+    const pending = this.approvals.get(rid)
+    if (pending === undefined) return { ok: false, reason: extra.reason ?? 'unknown-rid' }
+    if (pending.answered === true) return { ok: false, reason: 'already-answered' }
+    pending.answered = true
+    const grant = outcome === 'allowed-once'
+    let result
+    try {
+      result = await this.channel.request('answerApproval', { rid, outcome: grant ? 'allowed-once' : 'cancelled' })
+    } catch (error) {
+      pending.answered = false
+      log('approval-settle-failed', { rid, detail: String(error && error.message) })
+      return { ok: false, reason: 'ipc' }
+    }
+    if (result?.ok !== true) {
+      pending.answered = false
+      log('approval-settle-refused', { rid, error: result?.error })
+      return { ok: false, reason: result?.error }
+    }
+    this.approvals.delete(rid)
+    await this.patchCardQuiet(pending.messageId, noticeCard({
+      title: grant ? '已允许一次' : '已取消',
+      body: grant
+        ? `「${pending.toolName ?? '工具'}」这次操作已允许，仅此一次。`
+        : '这次操作按取消处理，agent 会停下来。',
+      state: grant ? 'done' : 'idle',
+    }))
+    log('approval-settled', { rid, outcome: grant ? 'allowed-once' : 'cancelled' })
+    return { ok: true }
+  }
+
+  /** The request expired (or the host withdrew it): cancel, and say why. */
+  async closeApproval({ rid, sessionId, reason }) {
+    const pending = this.approvals.get(rid)
+    if (pending === undefined) return
+    this.approvals.delete(rid)
+    const timedOut = reason === 'timeout'
+    await this.patchCardQuiet(pending.messageId, noticeCard({
+      title: timedOut ? '超时未答，已按取消处理' : '审批已撤回',
+      body: timedOut
+        ? '没有等到答复，这次操作按取消处理（沉默不等于拒绝，但也不会放行）。'
+        : '这次审批已经失效，agent 会停下来。',
+      state: 'idle',
+    }))
+    if (timedOut) {
+      await this.sendNotice({ sessionId, chatId: pending.chatId, text: `「${pending.toolName ?? '工具'}」的审批超时未答，已按取消处理。` })
+    }
+    log('approval-closed', { rid, sessionId: sessionId ?? pending.sessionId, reason })
+  }
+
   /** Route a typed answer to the one pending question of this session. */
   async tryAnswerText(event, sessionId) {
+    // An approval may be answered by typing 1 / 2 — checked first because those
+    // tokens are unambiguous, while a question answer can be any text.
+    const approvals = [...this.approvals.entries()].filter(([, pending]) => pending.sessionId === sessionId && pending.answered === false)
+    if (approvals.length > 0) {
+      const word = String(event.text ?? '').trim().toLowerCase()
+      const allow = ['1', '允许', '允许一次', 'y', 'yes', 'allow'].includes(word)
+      const deny = ['2', '取消', 'n', 'no', 'cancel'].includes(word)
+      if (allow || deny) {
+        if (approvals.length > 1) {
+          await this.sendNotice({ chatId: event.chatId, text: `这个会话有 ${approvals.length} 个待批操作，请直接点卡片上的按钮。` })
+          return true
+        }
+        const [rid] = approvals[0]
+        await this.settleApproval(rid, allow ? 'allowed-once' : 'cancelled')
+        return true
+      }
+    }
     const candidates = [...this.questions.entries()].filter(([, pending]) => pending.sessionId === sessionId && pending.answered === false)
     if (candidates.length === 0) return false
     if (candidates.length > 1) {
@@ -961,6 +1068,11 @@ class Relay {
     if (value === null || typeof value !== 'object') return
     // The callback window is 3 seconds and Feishu does NOT retry past it, so the
     // response goes out first; every await happens after this handler returns.
+    if (value.k === 'ap-allow' || value.k === 'ap-cancel') {
+      const outcome = value.k === 'ap-allow' ? 'allowed-once' : 'cancelled'
+      void this.settleApproval(value.rid, outcome).catch((error) => log('approval-click-failed', { detail: String(error && error.message) }))
+      return
+    }
     if (value.k === 'uq-pick' || value.k === 'uq-submit' || value.k === 'uq' || value.k === 'uqs') {
       const formValue = action.formValue
       void this.handleQuestionClick(action, value, formValue).catch((error) => log('click-failed', { detail: String(error && error.message) }))

@@ -494,3 +494,75 @@ test('attachments: a declared extension that disagrees is logged as extension-mi
   assert.match(line, /"declared":"\.png"/)
   assert.match(line, /"actual":"\.webp"/)
 })
+
+// --- 0.2.1: approvals over Feishu ---------------------------------------------
+
+const approvalCardOf = (sent) => sent.card
+
+test('approval: the card asks for one decision, with the tool and its arguments on it', async () => {
+  const { relay, feishu } = makeRelay()
+  await relay.openApproval({
+    rid: 'a1', sessionId: 's1', chatId: 'oc_1', sessionName: '统筹',
+    toolName: 'pwsh', reason: '需要跑构建', callId: 'call_1', argsPreview: 'npm run build', timeoutMs: 120000,
+  })
+  assert.equal(feishu.cards.length, 1)
+  const card = approvalCardOf(feishu.cards[0])
+  const buttons = card.body.elements.filter((element) => element.tag === 'button')
+  assert.equal(buttons.length, 2, 'exactly two answers, never a standing permission')
+  assert.deepEqual(buttons.map((b) => b.behaviors[0].value.k), ['ap-allow', 'ap-cancel'])
+  assert.equal(buttons[0].text.content, '允许一次')
+  const flat = JSON.stringify(card)
+  assert.match(flat, /pwsh/)
+  assert.match(flat, /npm run build/)
+  assert.match(flat, /需要跑构建/)
+  assert.match(flat, /1（允许）\/ 2（取消）/)
+})
+
+test('approval: clicking 允许一次 sends allowed-once and retires the card', async () => {
+  const { relay, feishu, channel } = makeRelay({ answers: { answerApproval: { ok: true } } })
+  await relay.openApproval({ rid: 'a2', sessionId: 's1', chatId: 'oc_1', toolName: 'pwsh' })
+  relay.onCardAction({ event: { operator: { open_id: 'ou_me' }, action: { value: { k: 'ap-allow', rid: 'a2' } } } })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const answer = channel.requests.find((request) => request.method === 'answerApproval')
+  assert.deepEqual(answer.params, { rid: 'a2', outcome: 'allowed-once' })
+  assert.equal(feishu.patches.length, 1, 'the card is rebuilt as a closed one')
+  assert.match(JSON.stringify(feishu.patches[0].card), /已允许一次/)
+})
+
+test('approval: clicking 取消 settles as cancelled, not as a refusal', async () => {
+  const { relay, channel, feishu } = makeRelay({ answers: { answerApproval: { ok: true } } })
+  await relay.openApproval({ rid: 'a3', sessionId: 's1', chatId: 'oc_1', toolName: 'pwsh' })
+  relay.onCardAction({ event: { operator: { open_id: 'ou_me' }, action: { value: { k: 'ap-cancel', rid: 'a3' } } } })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.deepEqual(channel.requests.find((r) => r.method === 'answerApproval').params, { rid: 'a3', outcome: 'cancelled' })
+  assert.match(JSON.stringify(feishu.patches[0].card), /已取消/)
+})
+
+test('approval: typing 1 or 2 answers it too', async () => {
+  const { relay, channel } = makeRelay({ answers: { answerApproval: { ok: true } } })
+  await relay.openApproval({ rid: 'a4', sessionId: 's1', chatId: 'oc_1', toolName: 'pwsh' })
+  const handled = await relay.tryAnswerText(event({ text: '1' }), 's1')
+  assert.equal(handled, true)
+  assert.deepEqual(channel.requests.find((r) => r.method === 'answerApproval').params, { rid: 'a4', outcome: 'allowed-once' })
+
+  await relay.openApproval({ rid: 'a5', sessionId: 's1', chatId: 'oc_1', toolName: 'pwsh' })
+  await relay.tryAnswerText(event({ text: '取消' }), 's1')
+  assert.deepEqual(channel.requests.filter((r) => r.method === 'answerApproval').at(-1).params, { rid: 'a5', outcome: 'cancelled' })
+})
+
+test('approval: a timeout is announced as a cancellation, and the card says so', async () => {
+  const { relay, feishu } = makeRelay()
+  await relay.openApproval({ rid: 'a6', sessionId: 's1', chatId: 'oc_1', toolName: 'pwsh', timeoutMs: 120000 })
+  await relay.closeApproval({ rid: 'a6', sessionId: 's1', reason: 'timeout' })
+  assert.match(JSON.stringify(feishu.patches[0].card), /超时未答，已按取消处理/)
+  const notice = feishu.texts.find((item) => /超时未答/.test(item.text))
+  assert.ok(notice !== undefined, 'the group is told the silence is why')
+  assert.match(notice.text, /pwsh/)
+})
+
+test('approval: no chat to ask in settles as cancelled instead of hanging', async () => {
+  const { relay, channel } = makeRelay({ answers: { answerApproval: { ok: true } } })
+  await relay.openApproval({ rid: 'a7', sessionId: 's-nowhere', toolName: 'pwsh' })
+  const answer = channel.requests.find((r) => r.method === 'answerApproval')
+  assert.deepEqual(answer.params, { rid: 'a7', outcome: 'cancelled' })
+})
