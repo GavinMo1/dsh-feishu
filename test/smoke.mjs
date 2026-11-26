@@ -118,9 +118,15 @@ async function main() {
   check('the progress card is patched in place', patched, patched ? '' : lastLines(6))
   const messages = JSON.parse(fs.readFileSync(path.join(root, 'mock', 'messages.json'), 'utf8'))
   const cards = messages.filter((item) => item.chatId === chatId && item.kind === 'card')
-  check('one card message carries many patches', cards.length === 1 && (cards[0].patched ?? 0) >= 2, `cards=${cards.length} patches=${cards[0]?.patched ?? 0}`)
+  // 0.1.5: the answer is its own card now, so "one card" has to mean "one card
+  // that keeps being patched" — a second *progress* card is still the bug.
+  const patchedCards = cards.filter((item) => (item.patched ?? 0) > 0)
+  check('one progress card carries many patches', patchedCards.length === 1 && (patchedCards[0].patched ?? 0) >= 2, `cards=${cards.length} patched=${patchedCards.length} patches=${patchedCards[0]?.patched ?? 0}`)
   const texts = messages.filter((item) => item.chatId === chatId && item.kind === 'text')
-  check('the final result arrives as a text message', texts.some((item) => item.text.includes('测试通过')), `texts=${texts.length}`)
+  // 0.1.5: the answer travels as a card, because a text message shows markdown
+  // source (`**`, `|`, ```) instead of rendering it.
+  const answerCards = cards.filter((item) => JSON.stringify(item.card).includes('测试通过'))
+  check('the final result arrives as a card, not as text', answerCards.length === 1 && !texts.some((item) => item.text.includes('测试通过')), `cards=${cards.length} answered=${answerCards.length} texts=${texts.length}`)
 
   // 6. an unmapped chat is refused, once per 10 minutes
   send(child, { t: 'test', name: 'feishu-message', payload: message('om_4', 'oc_unknown', 'ou_owner', '你好', Date.now()) })

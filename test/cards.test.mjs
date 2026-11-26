@@ -6,11 +6,11 @@ import assert from 'node:assert/strict'
 import {
   sanitizeForCard, splitForText, splitForCards, truncateBytes, byteLength,
   progressCard, questionCard, resultCards, serialize, countElements,
-  tidyMd, mendEmphasis,
+  tidyMd, mendEmphasis, gistOf, subtle,
   CARD_BYTE_LIMIT, MAX_CARD_ELEMENTS, isContentError,
 } from '../lib/cards.js'
 import { ChatRateLimiter } from '../lib/ratelimit.js'
-import { CardModel, reasonLabel, stateForReason, messageText } from '../lib/cardmodel.js'
+import { CardModel, reasonLabel, stateForReason, messageText, formatDuration } from '../lib/cardmodel.js'
 
 // Every property 2.0 rejects when it is present. A single stray 1.0 field fails
 // the whole send, so this is an allowlist check rather than a spot fix.
@@ -181,8 +181,9 @@ test('card model: a turn produces few visible lines and one bounded result', () 
     model.apply({ type: 'tool/result', data: { turn: 1, step, callId: `c${step}`, message: { content: [{ type: 'text', text: `out ${step}` }] } } })
   }
   const snap = model.snapshot()
-  assert.ok(snap.lines.length <= 24, 'the line list stays bounded')
-  assert.ok(snap.panels.length <= 4, 'the panel list stays bounded')
+  // 0.1.5: eight lines, because the card face is a "what now" strip, not a log.
+  assert.ok(snap.lines.length <= 8, 'the line list stays bounded')
+  assert.equal(snap.panels.length, 0, 'a running card carries no panel — that is what kept the patch from reflowing')
   assert.equal(snap.state, 'running')
 })
 
@@ -327,4 +328,189 @@ test('CASE cards: mendEmphasis reports the marker a chunk was cut inside', () =>
   assert.equal(mendEmphasis('普通文字'), '')
   // A `**` inside a fence is source text, never a pairing to mend.
   assert.equal(mendEmphasis('```\n**literal\n```'), '')
+})
+
+// ------------------------------------------------------- 0.1.5: presentation
+//
+// The card used to be a transcript: turn counter, step numbers, answer length, end
+// reason and a footer, all at body size, plus up to four expanded output panels.
+// Two of those cards stacked in a chat read as a wall. These cases pin the split
+// between "what the card face says" and "what the process panel keeps".
+
+/** A model on a fake clock, so a duration is a number and not a wall-clock race. */
+function clockModel(sessionName = '统筹') {
+  let now = 1_700_000_000_000
+  const model = new CardModel({ sessionName, now: () => now })
+  return { model, tick: (ms) => { now += ms } }
+}
+
+/** The card face: everything the user sees without expanding anything. */
+const faceOf = (card) => card.body.elements
+  .filter((element) => element.tag !== 'collapsible_panel')
+  .map((element) => element.content ?? '')
+  .join('\n')
+
+test('CASE cards: every state maps to its own template', () => {
+  console.log('CASE cards: every state maps to its own template')
+  const templateOf = (state) => progressCard({ title: 't', state }).header.template
+  assert.equal(templateOf('running'), 'wathet', 'running is the light blue, not the saturated blue slab')
+  assert.equal(templateOf('done'), 'green')
+  assert.equal(templateOf('failed'), 'red')
+  assert.equal(templateOf('waiting'), 'orange')
+  assert.equal(templateOf('idle'), 'grey')
+  const all = ['running', 'done', 'failed', 'waiting', 'idle'].map(templateOf)
+  assert.equal(new Set(all).size, all.length, 'no two states share a colour')
+})
+
+test('CASE cards: a subtitle is plain_text and absent when empty', () => {
+  console.log('CASE cards: a subtitle is plain_text and absent when empty')
+  const withSub = progressCard({ title: 't', subtitle: '统筹 · 11:27 开始' })
+  assert.equal(withSub.header.subtitle.tag, 'plain_text')
+  assert.equal(withSub.header.subtitle.content, '统筹 · 11:27 开始')
+  // 2.0 rejects what it does not know: "no subtitle" must be an absent key.
+  const without = progressCard({ title: 't', subtitle: '' })
+  assert.equal('subtitle' in without.header, false)
+})
+
+test('CASE cards: grey small text uses the notation size', () => {
+  console.log('CASE cards: grey small text uses the notation size')
+  const element = subtle('每做一步刷新一次')
+  assert.equal(element.tag, 'markdown')
+  assert.equal(element.text_size, 'notation', 'notations is the documented 12px auxiliary size')
+  assert.match(element.content, /color='grey'/)
+})
+
+test('CASE cards: gistOf takes the first real sentence', () => {
+  console.log('CASE cards: gistOf takes the first real sentence')
+  assert.equal(gistOf('**通了**：消息落进会话了。后面还有。'), '通了：消息落进会话了')
+  assert.equal(gistOf('# 标题\n\n第一句正文。第二句。'), '标题')
+  assert.equal(gistOf('```js\nconst a = 1\n```\n正文第一句。'), '正文第一句', 'fenced code never becomes the gist')
+  assert.equal(gistOf('[说明](https://open.feishu.cn) 说完了。'), '说明 说完了')
+  assert.equal(gistOf(''), '')
+  assert.equal(gistOf('很长'.repeat(50)), `${'很长'.repeat(50).slice(0, 39)}…`)
+})
+
+test('CASE card model: durations read well on a phone', () => {
+  console.log('CASE card model: durations read well on a phone')
+  assert.equal(formatDuration(0), '0 秒')
+  assert.equal(formatDuration(12_400), '12 秒')
+  assert.equal(formatDuration(65_000), '1 分 5 秒')
+  assert.equal(formatDuration(120_000), '2 分')
+  assert.equal(formatDuration(3_900_000), '1 小时 5 分')
+})
+
+test('CASE card model: the title carries the state and one quantity', () => {
+  console.log('CASE card model: the title carries the state and one quantity')
+  const { model, tick } = clockModel()
+  const start = model.apply({ type: 'turn/start', data: { turn: 100 } })
+  assert.equal(start.card.title, '运行中 · 0 步 · 0 秒')
+  assert.match(start.card.subtitle, /^统筹 · \d{2}:\d{2} 开始$/, 'the session name and start time live in the subtitle')
+  for (let index = 1; index <= 3; index += 1) {
+    model.apply({ type: 'tool/call', data: { callId: `c${index}`, name: 'bash', arguments: JSON.stringify({ command: 'npm test' }) } })
+  }
+  tick(12_000)
+  assert.equal(model.snapshot().title, '运行中 · 3 步 · 12 秒')
+  const end = model.apply({ type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  assert.equal(end.card.title, '已完成 · 3 步 · 用时 12 秒')
+  assert.doesNotMatch(end.card.title, /第 100 轮|统筹|completed/)
+})
+
+test('CASE card model: the turn counter, step numbers and end reason stay off the card', () => {
+  console.log('CASE card model: the turn counter, step numbers and end reason stay off the card')
+  const { model, tick } = clockModel()
+  model.apply({ type: 'turn/start', data: { turn: 100 } })
+  model.apply({ type: 'step/start', data: { step: 1 } })
+  model.apply({ type: 'tool/call', data: { callId: 'c1', name: 'bash', arguments: JSON.stringify({ command: 'npm test' }) } })
+  model.apply({ type: 'tool/result', data: { callId: 'c1', message: { content: [{ type: 'text', text: 'out' }] } } })
+  model.apply({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '通了。' }] } } })
+  tick(3000)
+  const end = model.apply({ type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  const card = progressCard(end.card)
+  const face = faceOf(card)
+  assert.doesNotMatch(face, /第 100 轮/, 'the turn counter is internal bookkeeping')
+  assert.doesNotMatch(face, /第 1 步/, 'a step number repeated the tool line')
+  assert.doesNotMatch(face, /▶ 第 .* 轮开始/, 'the turn banner is gone')
+  assert.doesNotMatch(face, /completed/, 'the green header already said it finished')
+  assert.doesNotMatch(JSON.stringify(card), /对话 .*第 .* 轮/, 'the footer is gone entirely')
+  // Still recoverable for whoever has to explain a turn afterwards.
+  const panel = card.body.elements.find((element) => element.tag === 'collapsible_panel')
+  assert.match(panel.elements[0].content, /第 100 轮/)
+  assert.match(panel.elements[0].content, /回复 3 字/)
+})
+
+test('CASE card model: a finished turn folds its steps into one collapsed panel', () => {
+  console.log('CASE card model: a finished turn folds its steps into one collapsed panel')
+  const { model, tick } = clockModel()
+  model.apply({ type: 'turn/start', data: { turn: 1 } })
+  for (let index = 1; index <= 5; index += 1) {
+    model.apply({ type: 'tool/call', data: { callId: `c${index}`, name: 'bash', arguments: JSON.stringify({ command: 'npm test' }) } })
+    model.apply({ type: 'tool/result', data: { callId: `c${index}`, message: { content: [{ type: 'text', text: `out ${index}` }] } } })
+  }
+  tick(12_000)
+  const end = model.apply({ type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  const card = progressCard(end.card)
+  const panels = card.body.elements.filter((element) => element.tag === 'collapsible_panel')
+  assert.equal(panels.length, 1, 'one panel, not one per tool')
+  assert.equal(panels[0].expanded, false, 'collapsed by default: the answer follows in its own message')
+  assert.match(panels[0].header.title.content, /^过程 · 5 步 · 用时 12 秒$/)
+  assert.match(panels[0].elements[0].content, /✓ bash/, 'the tool lines are inside the panel')
+  assert.match(panels[0].elements[0].content, /out 5/, 'so are the tool outputs')
+  // Whatever the process panel holds, the card face never shows it.
+  assert.equal(faceOf(card), '')
+})
+
+test('CASE card model: a running card keeps a constant element count', () => {
+  console.log('CASE card model: a running card keeps a constant element count')
+  const { model } = clockModel()
+  model.apply({ type: 'turn/start', data: { turn: 1 } })
+  model.apply({ type: 'tool/call', data: { callId: 'c1', name: 'bash', arguments: '{"command":"a"}' } })
+  const one = countElements(progressCard(model.snapshot()))
+  for (let index = 2; index <= 30; index += 1) {
+    model.apply({ type: 'tool/call', data: { callId: `c${index}`, name: 'bash', arguments: '{"command":"a"}' } })
+  }
+  const many = countElements(progressCard(model.snapshot()))
+  assert.equal(many, one, 'a stable element count is what makes a patch look like an in-place edit')
+})
+
+test('CASE card model: a failed turn puts the reason in the title', () => {
+  console.log('CASE card model: a failed turn puts the reason in the title')
+  const { model } = clockModel()
+  model.apply({ type: 'turn/start', data: { turn: 7 } })
+  const end = model.apply({ type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'rate_limit' } } } })
+  assert.equal(end.card.title, '出错 · error:rate_limit · 0 秒')
+  assert.equal(progressCard(end.card).header.template, 'red')
+  // An aborted turn is grey and named, not green and silent.
+  const { model: second } = clockModel()
+  second.apply({ type: 'turn/start', data: { turn: 1 } })
+  const aborted = second.apply({ type: 'turn/end', data: { reason: { kind: 'aborted', reason: { kind: 'feishu-stop' } } } })
+  assert.equal(aborted.card.title, '已中断 · aborted:feishu-stop')
+})
+
+test('CASE card model: a step on its own wakes nobody', () => {
+  console.log('CASE card model: a step on its own wakes nobody')
+  const model = new CardModel({ sessionName: 's' })
+  model.apply({ type: 'turn/start', data: { turn: 1 } })
+  assert.equal(model.apply({ type: 'step/start', data: { step: 1 } }), null)
+  let updates = 0
+  for (let index = 1; index <= 30; index += 1) {
+    if (model.apply({ type: 'step/start', data: { step: index } }) !== null) updates += 1
+    if (model.apply({ type: 'tool/call', data: { callId: `c${index}`, name: 'bash', arguments: '{"command":"x"}' } }) !== null) updates += 1
+  }
+  // Half the patches of the pre-0.1.5 model, which answered every step as well.
+  assert.equal(updates, 30)
+})
+
+test('CASE card model: no undefined value leaks into a card', () => {
+  console.log('CASE card model: no undefined value leaks into a card')
+  // Host JSON is lossless: an `undefined` property is a schema violation waiting
+  // to happen, so every optional field has to be dropped rather than nulled.
+  const { model, tick } = clockModel()
+  model.apply({ type: 'turn/start', data: { turn: 1 } })
+  model.apply({ type: 'tool/call', data: { callId: 'c1', name: 'read', arguments: '{"path":"a.js"}' } })
+  model.apply({ type: 'tool/result', data: { callId: 'c1', error: { reason: 'ENOENT' } } })
+  tick(2000)
+  const end = model.apply({ type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  walk(progressCard(end.card), (node) => {
+    for (const [key, value] of Object.entries(node)) assert.notEqual(value, undefined, `${key} must not be undefined`)
+  })
 })

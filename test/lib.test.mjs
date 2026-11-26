@@ -188,7 +188,9 @@ test('cards: the progress card declares update_multi so it can be patched', () =
   const card = progressCard({ title: '运行中', state: 'running', summary: 'hi', lines: ['第 1 步'] })
   assert.equal(card.schema, '2.0')
   assert.equal(card.config.update_multi, true)
-  assert.equal(card.header.template, 'blue')
+  // 0.1.5 moved the running header off `blue`: that slab was louder than the state
+  // it describes. `wathet` is the same blue family, one step lighter.
+  assert.equal(card.header.template, 'wathet')
   assert.ok(card.body.elements.length >= 2)
 })
 

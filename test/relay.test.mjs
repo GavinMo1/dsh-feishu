@@ -186,3 +186,51 @@ test('receipts: a reaction failure never breaks delivery', async () => {
   const { relay } = makeRelay({ answers: { deliver: { ok: true, flushed: true } }, feishu })
   await relay.deliver(event(), 's1', '你好')  // must not throw
 })
+
+// --- result path: markdown renders only inside a card ------------------------
+
+test('result: an answer goes out as a card, not as plain text', async () => {
+  const { relay, feishu } = makeRelay()
+  await relay.sendResult({ sessionId: 's1', chatId: 'oc_1', text: '# 结论\n\n**通了**：消息落进会话了。' })
+  assert.equal(feishu.texts.length, 0, 'a text message would show ** and # as literal characters')
+  assert.equal(feishu.cards.length, 1)
+  const card = feishu.cards[0].card
+  assert.equal(card.header.title.tag, 'plain_text')
+  assert.equal(card.header.title.content, '结论', 'the header carries the answer, not a generic 回复')
+  assert.equal(card.header.template, 'green')
+  assert.equal(card.config.update_multi, true, 'a shared card, or patch would refuse it later')
+})
+
+test('result: a table in the answer becomes a table component', async () => {
+  const { relay, feishu } = makeRelay()
+  await relay.sendResult({ sessionId: 's1', chatId: 'oc_1', text: '对比：\n\n| 项 | 值 |\n| --- | --- |\n| a | 1 |\n' })
+  const raw = JSON.stringify(feishu.cards[0].card)
+  assert.match(raw, /"tag":"table"/, 'Feishu markdown renders pipes literally, so the table has to be a component')
+})
+
+test('result: a card that cannot be sent falls back to text', async () => {
+  const feishu = fakeFeishu()
+  feishu.sendCard = async () => { throw new Error('230099 card content is bad') }
+  const { relay } = makeRelay({ feishu })
+  await relay.sendResult({ sessionId: 's1', chatId: 'oc_1', text: '**粗体** 与 `code`' })
+  assert.equal(feishu.cards.length, 0)
+  assert.equal(feishu.texts.length, 1, 'a failed card must never swallow the answer')
+  assert.match(feishu.texts[0].text, /\*\*粗体\*\*/, 'the pre-0.1.5 text path, unchanged')
+})
+
+test('result: a later card failing says so instead of repeating the answer', async () => {
+  const feishu = fakeFeishu()
+  let sent = 0
+  const realSend = feishu.sendCard
+  feishu.sendCard = async (chatId, card) => {
+    sent += 1
+    if (sent === 2) throw new Error('230099 card content is bad')
+    return realSend(chatId, card)
+  }
+  const { relay } = makeRelay({ feishu })
+  // Two pieces: 4000 characters per card is the split budget.
+  await relay.sendResult({ sessionId: 's1', chatId: 'oc_1', text: `**一**\n${'正文。'.repeat(2000)}` })
+  assert.equal(feishu.cards.length, 1, 'the first piece is already in the chat')
+  assert.equal(feishu.texts.length, 1, 'one line of explanation, not the whole answer again')
+  assert.match(feishu.texts[0].text, /第 2 段/)
+})

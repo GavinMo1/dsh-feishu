@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url'
 import { createReader, encode } from '../lib/ndjson.js'
 import { SeenStore } from '../lib/seen.js'
 import { files } from '../lib/paths.js'
-import { progressCard, questionCard, noticeCard, serialize, splitForText, truncateBytes, TEXT_BYTE_LIMIT } from '../lib/cards.js'
+import { progressCard, questionCard, noticeCard, resultCards, gistOf, serialize, splitForText, truncateBytes, TEXT_BYTE_LIMIT } from '../lib/cards.js'
 import { ChatRateLimiter } from '../lib/ratelimit.js'
 import { parseInbound, parseAnswerText, applyClick } from '../lib/commands.js'
 import { createFeishu, credentialStopVerdict, normalizeInbound, normalizeCardAction } from './feishu.mjs'
@@ -515,12 +515,59 @@ class Relay {
       await this.sendLongResultAsFile({ sessionId, chatId: target, body, bytes })
       return
     }
+    // The answer is the one thing a user actually reads, and a `text` message
+    // renders `**bold**`, pipe tables and code fences as literal characters —
+    // cards are the only path that renders markdown at all. The text path stays
+    // as the fallback, because a card that cannot be sent must never swallow the
+    // answer.
+    if (await this.sendResultAsCards({ sessionId, chatId: target, body })) return
+    await this.sendResultAsText({ sessionId, chatId: target, body })
+  }
+
+  /**
+   * Send the answer as one or more cards.
+   *
+   * @returns {Promise<boolean>} true when the caller has nothing left to do.
+   *
+   * A failure of the FIRST card returns false, and the caller re-sends the whole
+   * answer as text — at that point nothing has reached the chat, so there is
+   * nothing to duplicate. A failure of a later card is different: the earlier
+   * pieces are already in the chat, so re-sending everything as text would show
+   * the answer twice; the user gets one line saying which part is missing.
+   */
+  async sendResultAsCards({ sessionId, chatId, body }) {
+    let cards
+    try {
+      const gist = gistOf(body)
+      cards = resultCards({ title: gist === '' ? '回答' : gist, markdown: body, state: 'done' })
+    } catch (error) {
+      log('result-cards-build-failed', { sessionId, detail: String(error && error.message) })
+      return false
+    }
+    for (const [index, card] of cards.entries()) {
+      try {
+        await this.limiter.take(chatId, { priority: true })
+        this.count('sendCard')
+        await this.feishu.sendCard(chatId, card)
+      } catch (error) {
+        log('result-card-failed', { sessionId, part: index + 1, of: cards.length, detail: String(error && error.message) })
+        if (index === 0) return false
+        await this.sendNotice({ sessionId, chatId, text: `这段回答的第 ${index + 1} 段（共 ${cards.length} 段）没发出去。` })
+        return true
+      }
+    }
+    if (cards.length > 1) log('result-split', { sessionId, cards: cards.length })
+    return true
+  }
+
+  /** The pre-0.1.5 answer path, kept as the fallback when a card cannot be sent. */
+  async sendResultAsText({ sessionId, chatId, body }) {
     try {
       const chunks = splitForText(body)
       for (const chunk of chunks) {
-        await this.limiter.take(target, { priority: true })
+        await this.limiter.take(chatId, { priority: true })
         this.count('sendText')
-        await this.feishu.sendText(target, chunk)
+        await this.feishu.sendText(chatId, chunk)
       }
       if (chunks.length > 1) log('result-split', { sessionId, chunks: chunks.length })
     } catch (error) {

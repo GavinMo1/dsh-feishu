@@ -110,3 +110,24 @@ node test/smoke.mjs        (FEISHU_BRIDGE_STATE=<temp>)
 - 平台重推（`dup-dropped`）与过期事件（`stale-event-dropped`）**不给回执**，否则重试风暴会变成表情风暴。
 
 **仍然是已知盲点**：回执依赖 `im.message.reaction.create/delete`（tenant token 足够，权限不用改）。真机上只验过一次「加/删各一次 code=0」（见 card-plan §0.6.1），**没有在长跑里验过频控**（官方 1000 次/分、50 次/秒）；单人使用远低于上限，但没有实测数据。
+
+## 0.1.5 —— 回答进卡 + 卡面去噪（2026-11-26）
+
+来源：`card-plan.md`（提案）§0.5/§3/§4/§5。两个提交：`tidyMd`/`mendEmphasis` 单独一次（先落渲染正确性），其余一次。
+
+| 改动 | 之前的症状 | 修法 | 钉住它的测试 |
+|---|---|---|---|
+| 回答走 `msg_type: text` | `**粗体**`、`|表格|`、``` ``` ``` 在手机上全是原字符——因为 text 消息**不渲染 markdown**（官方 §1.4） | `sendResult` 改发 `resultCards()`：标题＝回答第一句（`gistOf` ≤40 字）、表格转 `table` 组件、卡不是 text。**硬兜底**：第一张卡失败就整段回退文本分片；后段失败只补一句「第 N 段没发出去」 | `relay.test.mjs` 四条（发卡 / 表格组件 / 兜底 / 后段失败不重复） |
+| 卡内加粗不渲染 | 飞书要求加粗语法**前后有空格**，中文 `**通了**：` 紧贴汉字 → 显示裸星号 | `tidyMd()`：整行粗体→`###`、行内粗体两侧补空格、两空格缩进→四空格、`---`→`<hr>`；围栏内不动。**代价**：`**重点**，` → `**重点** ，`（公司版同样取舍） | `cards.test.mjs` 四条 tidyMd 用例 |
+| 切块切断强调标记 | `splitForCards` 只记围栏；实测跨行粗体被切成 `1,1,0` 个 `**` | `mendEmphasis()`：切点落在 `**`/`__` 中间就块尾补齐、下块重开（围栏内的 `**` 算字面量） | `cards.test.mjs` 三条切块用例（修复后 `2,2,0`） |
+| 卡面塞满噪音 | 「▶ 第 100 轮开始」「第 N 步」「✓ 回复 1240 字」「■ 结束：completed」+ footer「对话 X · 第 N 轮」，全是正文同字号 | 四类整行删除；footer 删；标题改 `运行中 · 3 步 · 12 秒` / `已完成 · 3 步 · 用时 12 秒`，会话名挪进 `header.subtitle`；**出错/中断原因必须上标题** | `cards.test.mjs` 三条（标题格式 / 噪音不进卡面 / 失败原因上标题） |
+| 运行中卡越长越像日志 | 最多 4 个输出面板直接摊在卡上，元素数随工具数变 | 运行中只留最后 8 行、**零面板**（元素数恒定，patch 不重排）；结束时全部收进 1 个默认收起的「过程」面板 | `cards.test.mjs` 两条（折叠 / 元素数恒定） |
+| 每步一次 patch | `step/start` 每次都触发一次 `card/update` | 返回 `null`：一步不产生可见变化就不花 patch 预算（一轮 patch 次数约减半） | `cards.test.mjs` 的 `a step on its own wakes nobody`（30 步+30 工具 → 30 次更新，非 60） |
+| 配色过重 | 运行中 `blue` 是深色实底，比"在跑"这个语义重 | `running: blue → wathet`（浅蓝）；灰字加 `text_size: 'notation'`（12px 辅助字号）；结束卡保持绿色 | `cards.test.mjs` 的 `every state maps to its own template`、`grey small text uses the notation size` |
+
+验证：`npm test`（8 个文件）→ **141 tests, 141 pass, exit 0**；`node test/smoke.mjs` → **19/19, exit 0**；`node scripts/compat-check.mjs` → **70 PASS / 0 FAIL / 0 STALE**。
+
+**待真机确认（本地无法自证）**：
+- `text_size: 'notation'` 与折叠面板默认收起：只过了单测。若发卡报 `230099`，删 `subtle()` 里的 `text_size` 即回滚。
+- 回答卡的观感（标题取第一句是否够贴切、表格组件在手机上的宽度、多段回答的 `（1/2）` 后缀）。
+- 时长文案（`12 秒` / `1 分 5 秒`）在真机上的位置——它在标题里，实际是给"这轮跑了多久"一个数。
