@@ -330,6 +330,137 @@ test('CASE cards: mendEmphasis reports the marker a chunk was cut inside', () =>
   assert.equal(mendEmphasis('```\n**literal\n```'), '')
 })
 
+// ------------------------------------------------- 0.1.7: markers stay paired
+//
+// The live regression: `**`Typing`**` came back as `Typing ** ,` — the opening
+// marker gone, the rest pushed after the content, the span broken in the middle.
+// Two causes, both from matching text instead of pairing markers: a whole-line
+// bold regex with `.+?` could swallow a line holding two spans (and eat the first
+// marker as a heading marker), and a `\S` regex could put a space BETWEEN a marker
+// and what it wraps. The rule is now: spaces go outside a pair, never inside.
+
+/** Markers paired left to right; reports any whitespace sitting INSIDE a pair. */
+function innerSpaces(text) {
+  const bad = []
+  for (const mark of ['**', '__']) {
+    const at = []
+    let from = 0
+    for (;;) {
+      const index = text.indexOf(mark, from)
+      if (index < 0) break
+      from = index + mark.length
+      at.push(index)
+    }
+    at.forEach((index, slot) => {
+      const opening = slot % 2 === 0
+      const after = text[index + mark.length] ?? 'x'
+      const before = text[index - 1] ?? 'x'
+      if (opening && /\s/.test(after)) bad.push(text.slice(index, index + 8))
+      if (!opening && /\s/.test(before)) bad.push(text.slice(Math.max(0, index - 8), index + 2))
+    })
+  }
+  return bad
+}
+
+test('CASE cards: bold wrapping inline code keeps its pair intact', () => {
+  console.log('CASE cards: bold wrapping inline code keeps its pair intact')
+  // The reported shape. The only space is OUTSIDE, after the closing marker.
+  assert.equal(tidyMd('换成 **`Typing`**。'), '换成 **`Typing`** 。')
+  assert.deepEqual(innerSpaces(tidyMd('换成 **`Typing`**。')), [])
+  const out = tidyMd('把 `Typing` 换成 **`Typing`** 再试')
+  assert.equal((out.match(/\*\*/g) ?? []).length, 2, 'both markers survive')
+  assert.deepEqual(innerSpaces(out), [])
+})
+
+test('CASE cards: bold hugging Chinese still gets a space, outside only', () => {
+  console.log('CASE cards: bold hugging Chinese still gets a space, outside only')
+  // The 0.1.5 behaviour that must not regress.
+  assert.equal(tidyMd('这是一个**重点**，'), '这是一个 **重点** ，')
+  assert.equal(tidyMd('**通了**：这是回答'), '**通了** ：这是回答')
+})
+
+test('CASE cards: two bold spans on one line never become a heading', () => {
+  console.log('CASE cards: two bold spans on one line never become a heading')
+  // `.+?` used to match across both spans: the first marker was eaten as a
+  // heading marker and the rest were stranded mid-line.
+  for (const line of ['**粗一**接着**粗二**', '**a** b **c**', '**a** and **b**']) {
+    const out = tidyMd(line)
+    assert.doesNotMatch(out, /^###/, `${line} is a paragraph, not a section label`)
+    assert.equal((out.match(/\*\*/g) ?? []).length, 4, `both pairs survive in ${line}`)
+    assert.deepEqual(innerSpaces(out), [])
+  }
+  // A line that really is one label still becomes a heading.
+  assert.equal(tidyMd('**小结**：'), '### 小结')
+})
+
+test('CASE cards: full-width punctuation gets its space on the outside', () => {
+  console.log('CASE cards: full-width punctuation gets its space on the outside')
+  for (const punct of ['，', '。', '：', '；', '！', '？']) {
+    const out = tidyMd(`前文**重点**${punct}后文`)
+    assert.equal(out, `前文 **重点** ${punct}后文`, `space before ${punct}, never inside`)
+    assert.deepEqual(innerSpaces(out), [])
+  }
+})
+
+test('CASE cards: a bold span that wraps a line break closes with its space', () => {
+  console.log('CASE cards: a bold span that wraps a line break closes with its space')
+  const out = tidyMd('**跨行粗体\n第二行还是粗体**结束')
+  assert.equal(out, '**跨行粗体\n第二行还是粗体** 结束')
+  assert.deepEqual(innerSpaces(out), [])
+  // A blank line ends the paragraph: the next one must not inherit an open span.
+  assert.equal(tidyMd('**没闭合\n\n新段落**x'), '**没闭合\n\n新段落**x', 'nothing is invented across a paragraph break')
+})
+
+test('CASE cards: __ written bold is paired like the asterisk form', () => {
+  console.log('CASE cards: __ written bold is paired like the asterisk form')
+  assert.equal(tidyMd('__下划线粗体__后面'), '__下划线粗体__ 后面')
+  assert.equal(tidyMd('前面__下划线粗体__'), '前面 __下划线粗体__')
+  assert.deepEqual(innerSpaces(tidyMd('前面__下划线粗体__后面')), [])
+})
+
+test('CASE cards: a marker inside inline code is text, not a marker', () => {
+  console.log('CASE cards: a marker inside inline code is text, not a marker')
+  const line = '`**字面**` 与 **真粗**'
+  assert.equal(tidyMd(line), line, 'the code span keeps its asterisks and gets no inner space')
+  // `***x***` is bold+italic, a different construct: leave the run alone.
+  assert.equal(tidyMd('***粗斜体***'), '***粗斜体***')
+})
+
+test('CASE cards: a cut right after an opening marker moves it instead of doubling it', () => {
+  console.log('CASE cards: a cut right after an opening marker moves it instead of doubling it')
+  // Appending a closer to a chunk that already ends with the opener gives `****`,
+  // which Feishu shows as literal text.
+  const pieces = splitForCards(`${'a'.repeat(118)}**${'b'.repeat(200)}**`, 120)
+  assert.ok(pieces.length > 1)
+  assert.equal((pieces[0].match(/\*\*/g) ?? []).length, 0, 'the dangling opener left')
+  assert.ok(pieces[1].startsWith('**'), 'and reopened the next chunk')
+  for (const piece of pieces) assert.equal((piece.match(/\*\*/g) ?? []).length % 2, 0, 'every chunk balanced')
+})
+
+test('CASE cards: mendEmphasis ignores a marker inside inline code', () => {
+  console.log('CASE cards: mendEmphasis ignores a marker inside inline code')
+  assert.equal(mendEmphasis('`**` 两个字面星号'), '', 'a code span is not an open bold')
+  assert.equal(mendEmphasis('**真的没闭合'), '**')
+})
+
+test('CASE cards: no marker hugs its own content anywhere in a result card', () => {
+  console.log('CASE cards: no marker hugs its own content anywhere in a result card')
+  const markdown = [
+    '换成 **`Typing`**。语义是"正在处理"',
+    '并且要求它**先用真凭据验一次加+删**，确认这个 emoji key 合法再写死',
+    '**粗一**接着**粗二**',
+    '**跨行粗体',
+    '第二行还是粗体**结束',
+    '__下划线粗体__后面',
+    '`**字面**` 与 **真粗**',
+  ].join('\n')
+  const card = resultCards({ title: 't', markdown })[0]
+  const content = card.body.elements.map((element) => element.content ?? '').join('\n')
+  assert.deepEqual(innerSpaces(content), [], 'a space between a marker and its content breaks the span')
+  assert.equal((content.match(/\*\*/g) ?? []).length % 2, 0, 'every marker still paired')
+  assert.doesNotMatch(content, /^###/m, 'no paragraph was mistaken for a section label')
+})
+//
 // ------------------------------------------------------- 0.1.5: presentation
 //
 // The card used to be a transcript: turn counter, step numbers, answer length, end
