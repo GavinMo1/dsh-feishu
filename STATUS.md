@@ -170,3 +170,5 @@ node test/smoke.mjs        (FEISHU_BRIDGE_STATE=<temp>)
 - 测试：`relay.test.mjs` 六条（双改、非管理员、缺 scope、其它码、映射失败不碰群名、70 字截到 60）+ `feishu.test.mjs` 两条（real 只传 name、mock 改名与 232006）+ `plugin.test.mjs` 一条（CardModel 跟名）。
 
 **仍未验**：真机上「`/rename` 之后飞书群名确实变了」这一步——我是用同一对凭据对**真群**做了一次 no-op PUT 拿到 `code=0`，没有真的改用户群的名字；`232002`/`230027` 两条分支也只有单测，没有真机样本。
+
+**发布口径**：`v0.1.7` 与 `v0.1.8` 是两个会话并行撞号，`c829fe8` 内已是 0.1.8，故 `v0.1.7` tag 已删除（本地与远端），发布口径以 `v0.1.8` 为准。
