@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import {
   sanitizeForCard, splitForText, splitForCards, truncateBytes, byteLength,
   progressCard, questionCard, resultCards, serialize, countElements,
+  tidyMd, mendEmphasis,
   CARD_BYTE_LIMIT, MAX_CARD_ELEMENTS, isContentError,
 } from '../lib/cards.js'
 import { ChatRateLimiter } from '../lib/ratelimit.js'
@@ -228,4 +229,102 @@ test('card model: two assistant messages append, reasoning still excluded', () =
   model.apply({ type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: 'think-1' }, { type: 'text', text: 'one' }] } } })
   model.apply({ type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: 'think-2' }, { type: 'text', text: 'two' }] } } })
   assert.equal(model.resultText, 'one\n\ntwo')
+})
+
+// ------------------------------------------------------------ markdown hygiene
+//
+// The live symptom: `**加粗**` showed up as literal asterisks. Not because the
+// element was the wrong type — it was `markdown` all along — but because Feishu
+// only renders bold when the syntax has a space on both sides, and because a cut
+// inside a bold span leaves half a marker at each end.
+
+test('CASE cards: tidyMd puts a space around bold that hugs text', () => {
+  console.log('CASE cards: tidyMd puts a space around bold that hugs text')
+  assert.equal(tidyMd('这是**重点**内容'), '这是 **重点** 内容')
+  assert.equal(tidyMd('中文**粗体**中文'), '中文 **粗体** 中文')
+  // Known, accepted cost (see the tidyMd doc comment): a space lands before the
+  // punctuation. A thin space beats `**通了**：` rendered verbatim.
+  assert.equal(tidyMd('**通了**：这是回答'), '**通了** ：这是回答')
+  // Already spaced: leave it alone rather than doubling the space.
+  assert.equal(tidyMd('已经 **留白** 的'), '已经 **留白** 的')
+})
+
+test('CASE cards: tidyMd lifts a bold-only line into a heading and a rule into hr', () => {
+  console.log('CASE cards: tidyMd lifts a bold-only line into a heading and a rule into hr')
+  assert.equal(tidyMd('**小结**：\n---\n正文'), '### 小结\n<hr>\n正文')
+  // Two spaces of indent is not a sub-list in Feishu; four is.
+  assert.equal(tidyMd('  - 子项'), '    - 子项')
+  assert.equal(tidyMd('- 顶层'), '- 顶层')
+})
+
+test('CASE cards: tidyMd never rewrites fenced code', () => {
+  console.log('CASE cards: tidyMd never rewrites fenced code')
+  const code = '```js\nconst a = **b**\n```'
+  assert.equal(tidyMd(code), code)
+  // A bold-looking line inside a fence is source text, not a heading.
+  assert.equal(tidyMd('```\n**not a heading**\n```'), '```\n**not a heading**\n```')
+})
+
+test('CASE cards: prose stays a markdown element and keeps its markers', () => {
+  console.log('CASE cards: prose stays a markdown element and keeps its markers')
+  const card = progressCard({
+    title: '已完成 · 1 步 · 用时 3 秒',
+    summary: '结论：**通了**，见 `cards.js` 与 [说明](https://open.feishu.cn)',
+    lines: ['▸ bash · npm test', '✓ bash · npm test'],
+    panels: [{ title: '过程', body: '**输出**：\n```js\nconst a = 1\n```' }],
+  })
+  const summary = card.body.elements[0]
+  assert.equal(summary.tag, 'markdown', 'prose must never degrade to plain_text')
+  assert.equal(typeof summary.content, 'string')
+  assert.match(summary.content, /\*\*通了\*\* /, 'bold keeps a trailing space so Feishu renders it')
+  assert.match(summary.content, /`cards\.js`/, 'inline code survives')
+  assert.match(summary.content, /\[说明\]\(https:\/\/open\.feishu\.cn\)/, 'a link survives with its schema')
+  const panel = findTag(card, 'collapsible_panel')[0]
+  assert.match(panel.elements[0].content, /### 输出/, 'a bold-only line inside a panel becomes a heading too')
+  assert.match(panel.elements[0].content, /```js/, 'the fence survives')
+})
+
+test('CASE cards: the question card keeps its current rendering', () => {
+  console.log('CASE cards: the question card keeps its current rendering')
+  // Scoped on purpose (2026-11-26): tidyMd covers the progress and result cards
+  // only; the question card has not been seen on a real device yet.
+  const card = questionCard({ rid: 'q1', sessionName: 's', questions: [{ id: 'a', question: '**要不要**改？', options: [{ label: 'A' }] }] })
+  const raw = JSON.stringify(card)
+  assert.match(raw, /\*\*要不要\*\*/, 'no injected spaces in the question text')
+  assert.doesNotMatch(raw, /###/, 'a bold-only question line must not become a heading')
+})
+
+test('CASE cards: a split keeps every bold marker paired', () => {
+  console.log('CASE cards: a split keeps every bold marker paired')
+  // Measured before the fix: three pieces carrying 1, 1, 0 markers.
+  const markdown = `开头一行\nmd 中间\n**${'很长的粗体'.repeat(80)}\n还是粗体**\n结尾一行`
+  const pieces = splitForCards(markdown, 400)
+  assert.equal(pieces.length, 3, 'the fixture has to straddle three pieces')
+  for (const [index, piece] of pieces.entries()) {
+    const markers = (piece.match(/\*\*/g) ?? []).length
+    assert.equal(markers % 2, 0, `piece ${index + 1} carries ${markers} markers:\n${piece.slice(0, 60)}`)
+  }
+  // Only markers were added, no words: the text itself is unchanged.
+  assert.equal(pieces.join('').replace(/\*\*/g, ''), markdown.replace(/\*\*/g, ''))
+})
+
+test('CASE cards: fences and emphasis both survive the same cut', () => {
+  console.log('CASE cards: fences and emphasis both survive the same cut')
+  const lines = ['开头', '**' + '粗体'.repeat(120), '仍粗体**', '```js', ...Array.from({ length: 120 }, (_, i) => `const v${i} = ${i}`), '```', '结尾']
+  const pieces = splitForCards(lines.join('\n'), 600)
+  assert.ok(pieces.length > 2)
+  for (const [index, piece] of pieces.entries()) {
+    assert.equal(((piece.match(/\*\*/g) ?? []).length) % 2, 0, `piece ${index + 1} unbalanced bold`)
+    assert.equal(((piece.match(/^```/gm) ?? []).length) % 2, 0, `piece ${index + 1} unbalanced fence`)
+  }
+})
+
+test('CASE cards: mendEmphasis reports the marker a chunk was cut inside', () => {
+  console.log('CASE cards: mendEmphasis reports the marker a chunk was cut inside')
+  assert.equal(mendEmphasis('**未闭合'), '**')
+  assert.equal(mendEmphasis('**已闭合**'), '')
+  assert.equal(mendEmphasis('__未闭合'), '__')
+  assert.equal(mendEmphasis('普通文字'), '')
+  // A `**` inside a fence is source text, never a pairing to mend.
+  assert.equal(mendEmphasis('```\n**literal\n```'), '')
 })
