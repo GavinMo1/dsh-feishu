@@ -289,6 +289,82 @@ test('question: an unbound session is never claimed', async () => {
   assert.equal(nextCalls, 1)
 })
 
+// ---- whoever spoke last answers (the "desktop spun forever" bug) ----
+
+/** A bridge with a live channel, so a claim would actually reach the relay. */
+function claimable(ctx, config) {
+  const bridge = makeBridge(ctx, config === undefined ? {} : { config })
+  bridge.groups.bind('sess-a', 'oc_1', 'DSH · A')
+  const sent = []
+  bridge.channel = { closed: false, notify: (name, data) => sent.push({ name, data }), request: async () => ({ ok: true }), onDown: () => {} }
+  return { bridge, sent }
+}
+
+test('question: a desktop turn keeps the question on the desktop', async () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const { bridge, sent } = claimable(ctx)
+  bridge.noteOrigin('sess-a', 'desktop')
+  let nextCalls = 0
+  const outcome = await bridge.onUserQuestion({ agent: ctx.agents.get('sess-a'), questions: [] }, async () => { nextCalls += 1; return { answers: ['desktop'] } })
+  assert.equal(nextCalls, 1, 'the desktop answerer gets its turn')
+  assert.deepEqual(outcome, { answers: ['desktop'] })
+  assert.equal(sent.filter((item) => item.name === 'question/request').length, 0, 'and nothing was claimed')
+})
+
+test('question: an unknown origin after a restart is never claimed', async () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const { bridge, sent } = claimable(ctx)
+  // No noteOrigin at all: this is a freshly restarted Host, and the in-memory
+  // record is gone by design. Unknown must mean "let the desktop show it".
+  let nextCalls = 0
+  await bridge.onUserQuestion({ agent: ctx.agents.get('sess-a'), questions: [] }, async () => { nextCalls += 1; return { answers: [] } })
+  assert.equal(nextCalls, 1)
+  assert.equal(sent.filter((item) => item.name === 'question/request').length, 0)
+})
+
+test('question: five minutes after a Feishu message the phone still answers', async () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const { bridge, sent } = claimable(ctx)
+  bridge.noteOrigin('sess-a', 'feishu', Date.now() - 5 * 60 * 1000)
+  const running = bridge.onUserQuestion({ agent: ctx.agents.get('sess-a'), questions: [{ id: 'a', question: 'Q' }] }, async () => { throw new Error('the desktop must not see this one') })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  const asked = sent.find((item) => item.name === 'question/request')
+  assert.ok(asked !== undefined, 'the question went to the phone')
+  assert.equal(bridge.handlers().answerQuestion({ rid: asked.data.rid, answers: [{ id: 'a', selected: ['x'] }] }).ok, true)
+  assert.deepEqual(await running, { answers: [{ id: 'a', selected: ['x'] }] })
+})
+
+test('question: thirty minutes after a Feishu message it is the desktop turn', async () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const { bridge, sent } = claimable(ctx)
+  bridge.noteOrigin('sess-a', 'feishu', Date.now() - 30 * 60 * 1000)
+  let nextCalls = 0
+  await bridge.onUserQuestion({ agent: ctx.agents.get('sess-a'), questions: [] }, async () => { nextCalls += 1; return { answers: ['too late'] } })
+  assert.equal(nextCalls, 1)
+  assert.equal(sent.filter((item) => item.name === 'question/request').length, 0)
+})
+
+test('question: the origin comes from the message itself, not from a second guess', () => {
+  const ctx = fakeCtx()
+  ctx.addAgent('sess-a')
+  const bridge = makeBridge(ctx)
+  const session = ctx.agents.get('sess-a').session
+  // What deliver() writes.
+  bridge.noteOriginFromEvent(session, { type: 'user/message', data: { content: [{ type: 'text', text: '[飞书群消息 ou_owner @ oc_1]\n跑一下测试' }] } })
+  assert.equal(bridge.questionOriginVerdict('sess-a').claim, true)
+  // What the GUI writes.
+  bridge.noteOriginFromEvent(session, { type: 'user/message', data: { content: [{ type: 'text', text: '跑一下测试' }] } })
+  assert.deepEqual(bridge.questionOriginVerdict('sess-a'), { claim: false, reason: 'desktop', ageSeconds: 0 })
+  // Anything that is not a user message changes nothing.
+  bridge.noteOrigin('sess-a', 'feishu')
+  bridge.noteOriginFromEvent(session, { type: 'turn/start', data: { turn: 1 } })
+  assert.equal(bridge.questionOriginVerdict('sess-a').claim, true)
+})
+
 test('approval: nothing is auto-allowed any more — no channel means cancelled', async () => {
   const ctx = fakeCtx()
   ctx.addAgent('sess-a')

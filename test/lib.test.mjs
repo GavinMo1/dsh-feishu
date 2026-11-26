@@ -15,7 +15,7 @@ import { SeenStore, validateSeen, DEFAULT_RETENTION_MS } from '../lib/seen.js'
 import { GroupsStore, validateGroups, STATE_VERSION, UNKNOWN_VERSION, LIVE, CLOSED } from '../lib/groups.js'
 import { byteLength, splitForText, truncateBytes, progressCard, serialize, CARD_BYTE_LIMIT, RESULT_CHUNK_BYTES } from '../lib/cards.js'
 import { parseInbound, parseAnswerText, applyClick, fromClicks } from '../lib/commands.js'
-import { migrateState, STATE_DIR_NAME } from '../lib/paths.js'
+import { migrateState, stateBaseFor, STATE_DIR_NAME } from '../lib/paths.js'
 
 function scratch(name) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `feishu-bridge-${name}-`))
@@ -324,4 +324,20 @@ test('state: an explicit FEISHU_BRIDGE_STATE never migrates anything', () => {
   const result = migrateState({ LOCALAPPDATA: base, FEISHU_BRIDGE_STATE: path.join(base, 'elsewhere') })
   assert.deepEqual(result, { migrated: false, skipped: 'env-override' })
   assert.equal(fs.existsSync(path.join(base, 'cc-feishu-dsh')), true)
+})
+
+test('state: each platform gets its own conventional base directory', () => {
+  const home = os.homedir()
+  // Windows: %LOCALAPPDATA%, and the documented fallback when it is unset.
+  assert.equal(stateBaseFor('win32', { LOCALAPPDATA: 'C:\\Users\\x\\AppData\\Local' }), 'C:\\Users\\x\\AppData\\Local')
+  assert.equal(stateBaseFor('win32', {}), path.join(home, 'AppData', 'Local'))
+  // macOS: Application Support, and it must NOT honour XDG_STATE_HOME — a Mac
+  // ignores that variable, so reading it would point the bridge somewhere nobody
+  // looks (and where nothing else on the machine cleans up).
+  assert.equal(stateBaseFor('darwin', { XDG_STATE_HOME: '/tmp/xdg' }), path.join(home, 'Library', 'Application Support'))
+  assert.equal(stateBaseFor('darwin', { LOCALAPPDATA: '/tmp/win' }), path.join(home, 'Library', 'Application Support'))
+  // Linux and the BSDs: XDG first, then the XDG default.
+  assert.equal(stateBaseFor('linux', { XDG_STATE_HOME: '/tmp/xdg' }), '/tmp/xdg')
+  assert.equal(stateBaseFor('linux', {}), path.join(home, '.local', 'state'))
+  assert.equal(stateBaseFor('freebsd', {}), path.join(home, '.local', 'state'))
 })

@@ -224,18 +224,70 @@ node test/smoke.mjs        (FEISHU_BRIDGE_STATE=<temp>)
 - **`/compact`**：`index.js` 新增 `runHostCommand()` → `ctx.commands.execute(agent, '/compact', [], signal)`（`resolveAgent` 拿绑定会话的 agent，和 deliver/steer 同一条路）。relay 把结果翻成人话：`Compacted 37 history items (~12000 tokens).` →「压完了，收掉 37 条历史（约 12k tokens）」；`undefined` →「这台 DSH 没有 /compact」；六个 `ManualCompactionError` 码各自一句；**`busy` 是常态不是错误**（「正忙，等它停下来再压」），不重试不排队。已加进 `COMMANDS` 白名单与 `/help`。
 - **Linux 前置**：实例锁在非 Windows 走 unix socket（带 stale 探测），`lib/paths.js` 在非 Windows 用 `XDG_STATE_HOME` / `~/.local/state`。CI workflow 还没建（统筹裁定后补）。
 
-### 0.3.1 的 CI 交不了：token 缺 `workflow` scope（2026-11-26）
+### CI 主动放弃（2026-11-26，用户裁定）
 
-`.github/workflows/ci.yml` 已经写好并在本地跑过（文件在仓库工作树里），但 **push 被 GitHub 拒了**：
+`0.3.1` 时曾把 `.github/workflows/ci.yml` 写好（两 job、node 24、九份单测 + smoke + compat，compat 在 `cannot locate app.asar` 时 skip 而不是 fail），但 **push 被 GitHub 拒了——OAuth token 缺 `workflow` scope**（`gh auth status` 只有 `gist, read:org, repo`）。
 
-```
-! [remote rejected] main -> main (refusing to allow an OAuth App to create or update
-  workflow `.github/workflows/ci.yml` without `workflow` scope)
-```
+随后用户明确否掉整件事：**「不浪费人家的服务器资源，暂时只给自己用」**。所以：
 
-`gh auth status` 的 token scopes 是 `gist, read:org, repo` —— **没有 `workflow`**。这是账号授权范围问题，不是文件问题。两条解法（都需要用户动手，我做不了）：
+- `.github/` 整个目录**已移入回收站**，仓库里没有未跟踪的 workflow 文件，token 的事也不再碰；
+- **不做双平台门禁**——单人自用、主力是 Windows，两个 runner 的收益撑不起这个成本；
+- **Linux/macOS 的代码路径保留**（用户说以后可能上 macOS）：实例锁的 unix socket 分支、`lib/paths.js` 的三分支都留着，它们是给「以后真在 mac 上跑服务」用的，不是给 CI 用的。
 
-1. `gh auth refresh -s workflow`（会开浏览器走一次设备码），然后 `git add .github/workflows/ci.yml && git commit && git push`；
-2. 或者换一个带 `workflow` scope 的 PAT 推这一个文件。
+这条记在这里，是为了下一次有人问「为什么没有 CI」时不用重新考古。
 
-所以 **0.3.1 这次提交只含代码与测试（`2da1cca`），不含 workflow 文件**；提交信息里写了 CI 的设计，但那一条要等上面任一步做完才真正生效。workflow 内容本身没有争议：两 job（ubuntu + windows）、node 24、九个单测文件 + smoke + compat，**compat 在 `cannot locate app.asar` 时 skip（exit 2 且匹配该串），其它非 0 一律 fail，不用 `continue-on-error`**。
+## 0.4.0 —— 谁最后说话谁回答 + 敏感路径名单 + 侧栏徽标（2026-11-26）
+
+三件事一次发：一个**真机撞出来的 bug**（用户被迫重启 DSH）、调研清单里的 ③ 与 ④。
+
+### 一、提问只发手机 → 桌面永远空白（优先修）
+
+**现象**：用户坐在电脑前，web 侧调 `ask_user_question`，桌面端只转圈；用户以为工具卡死，重启了 DSH。
+
+**证据**（`bridge.log`）：`question-claimed rid=q1` → `question-opened`（卡片已发到飞书）→ 1 分 59 秒后 `question-handed-back rid=q1`（重启 dispose → 通道 down → `next()`）。`pending.json.bak.1` 里有 q1 的完整内容，说明 claim 本身是成功的。
+
+**根因**：`index.js` 的 `onUserQuestion` 用 `prepend` 抢下 `user-questions/request` 后**只发给飞书**，桌面端永远拿不到。这不是超时，是**单边独占**，所以「桌面像卡死」是必然而不是偶发。
+
+**修法（统筹定案，照做）**：**谁最后说话，谁回答问题。**
+
+- `index.js` 新增 `origins`（`sessionId → {origin, at}`，**只在内存里**）：`deliver()`/`steer()` 成交记 `feishu`；`session/event` 的 `user/message` 事件按文本认来源——带 `[飞书群消息 …]` 前缀（`deliver` 加的，用户伪造不了）算 `feishu`，其余算 `desktop`；`/steer` 没有发送者所以没有前缀，靠 `injected` 记住那一行文本。
+- `onUserQuestion` 增加前置判断：**来源不是 feishu / 距上次飞书输入超过 10 分钟 / 没有记录（刚重启）→ `return next()`**，让桌面自己弹。`config.auto_answer_user_questions === false` 这个总开关语义不变。
+- 新日志 **`question-deferred-to-desktop`**（`sessionId` + `reason` = `desktop` / `stale` / `no-record` + `ageSeconds`）——以后判断「为什么到/没到手机」只看这一行。
+- **明确不做**「等 N 秒没人答就交给桌面」：那会让桌面和手机同时能答同一个问题，比现在更糟；问题发出去就必须有唯一归属。
+- 测试 5 条：桌面来源 → `next()` 且没有 `question/request`；**无记录**（重启后）→ 不抢；5 分钟前来自飞书 → 抢并答回；30 分钟前 → 不抢；来源由消息文本判定（前缀 / 普通文本 / 非 user 事件不改变）。
+
+**没做到的**：真机上「用户在桌面打字 → 提问不再跑飞书」这一步我没法自证——需要一次真实的桌面提问。桌面来源的识别靠 `user/message` 事件，这个事件的存在与载荷在宿主源码里核实过（`SessionEventMap['user/message']: UserMessage`），但**没有真机样本**。
+
+### 二、③ 敏感路径名单（`lib/fileguard.js`）
+
+名单抄、机制不抄（调研结论）：我们本来就是**根级 `isInside`**，比「任一段命中即拒」准。
+
+- `DEFAULT_DENIED_NAMES` 从 6 个扩到 **17 个**：`.ssh .gnupg .aws .azure .kube .gcloud .docker .password-store .terraform.d .config .claude .dsh` + 单文件 `.netrc .npmrc .credentials .git-credentials .pgpass`（被拒的条目匹配自身，所以文件也能进这张表）。
+- 新增 `DEFAULT_DENIED_FILE_NAMES` + `isDeniedFileName()`：**文件名精确匹配** `id_rsa id_ed25519 id_ecdsa id_dsa .env .npmrc .netrc .credentials shadow passwd`，**工作区里也拒**。理由：工作区里叫 `id_rsa` 的文件没有正当用途，而它一进聊天就收不回来。
+- 新拒绝原因 `denied-name` + 一句人话（「这个文件名是凭据类文件（…），我没发。」）。
+- 已知误伤（有意接受）：工作区里真有一个叫 `passwd`/`shadow` 的文件会被拒。反过来「任一目录段命中即拒」会连 `passwd/` 目录下的正常文件一起拒，所以还是选了文件名级。
+- 测试 4 组：17 个根目录逐个被拒（含放在工作区里的情形）、10 个敏感文件名在工作区里被拒、`id_rsa.example` / `notes-passwd.md` / `.env.local` / `shadow-box.png` **不误伤**、`passwd/` 目录下的普通文件放行、大小写（`.ENV`）一致拒。
+
+### 三、④ 侧栏徽标（`client.js` + `index.js` 的 `/dsh-feishu/bound`）
+
+目的：`/list` 只给文字，给不出「哪条会话在手机上」。给**每个能被飞书群触达的会话**在侧栏行尾挂一个青色 `IM` 徽标。
+
+- **宿主半边**：`index.js` 用 `ctx.get('webServer').register({ kind: 'exact', path: '/dsh-feishu/bound', resource })` 注册一条只读路由；resource **先调 `connection.requestRejection({ headers })`**——DSH 的具名路由先应答、后检查，不自鉴权就是任何网页都能读到的 session id 泄露面。拒绝时 `new Response(null, { status })`（无 body），成功时 `application/json` + `cache-control: no-store` + `nosniff`。
+- **不进 `inject` 列表**：`inject` 是整插件的闸门，一个徽标不该让整个桥在无 web carrier 的部署里不加载。没有 `webServer` 时记一行 `indicator-route-skipped`，桥照常送消息。
+- **客户端半边**：新增 `client.js`（`window.__ModuleLoader__.load` 格式，`dsh.client = { platform:'web', immediately:true, inject:['@deepseek-ai/dsh-client-ui-workspace'] }`），`ctx.slots.inject('sidebar.session.row.trailing', …)` 注册 `id: 'dsh-feishu-bound'`、`order: 100`，组件是**不可点**的 `span`（`pointerEvents:'none'`），只在该行的 `sessionId` 命中绑定表时才画。
+- **一个共享轮询**（5 秒；`document.hidden` 时 60 秒一次；失败退避到 60 秒封顶），不是每行一个定时器；**失败保留上一次结果**（一次掉线不该让所有徽标闪一下又消失）；`useSyncExternalStore` 只在 id 集合真变时才通知，避免每 5 秒重渲染整个侧栏。
+- **偏离原方案一处**：原案是「relay 落盘 `{activeSessionId}`，宿主读文件」。改成了**宿主直接读自己的内存表**——同一个进程里 `groups` 就是唯一真相，落盘只会多一个会和表不一致的文件。仍是「宿主自鉴权路由 + 官方 slot + 不可交互 span」，没有多出来的权限。要回退成文件版是三行的事。
+- **payload 也比原案宽一点**：`{ v:1, activeSessionId, boundSessionIds, at }`。`activeSessionId` 按原案在（最近使用的那条），但一个群一条会话，这个桥**能绑多条**，只照一个 id 画会让另外几条该亮的行不亮。
+
+**没做到的**：`client.js` 属于**浏览器构建产物**，DSH 的 boot manifest 只在启动时收集一次，所以**徽标要等一次 DSH 重启才会出现**；本轮只能保证 `compat-check` 对 slot 与两个 API 的断言、单测、以及路由本身。
+
+### 四、macOS 路径
+
+`lib/paths.js` 改成三分支：Windows → `%LOCALAPPDATA%`；macOS（`process.platform === 'darwin'`）→ `~/Library/Application Support/dsh-feishu`；其余 → `$XDG_STATE_HOME` 或 `~/.local/state`。**macOS 不认 XDG**，所以那一支不读它。
+为了能在非 Mac 上测这支，判断抽成纯函数 `stateBaseFor(platform, env)`（`process.platform` 打不了桩，参数可以），`localAppData` 退化成一行调用。
+
+### 五、门禁
+
+单测 **249/249**（十份文件）、冒烟 **19/19**、`node scripts/compat-check.mjs` **73 PASS / 0 FAIL / 0 STALE**（新增 A71 `webServer.register` + `WebResource`、A72 `connection.requestRejection` + `ConnectionRequestRejection`、A73 `sidebar.session.row.trailing` 席位与 `sessionId` 座位）。
+
+**发布口径**：`package.json` 0.4.0，tag `dsh-feishu/v0.4.0`。0.4.0 是本会话的版本号；另一个会话在 `NOTES-COMPETITORS.md` 上还有未提交的改动，**没有一起提交**。

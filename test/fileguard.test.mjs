@@ -6,7 +6,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { checkSendable, buildAllowedRoots, buildDeniedRoots, isInside, denialMessage } from '../lib/fileguard.js'
+import { checkSendable, buildAllowedRoots, buildDeniedRoots, isDeniedFileName, isInside, denialMessage } from '../lib/fileguard.js'
 
 function workspace() {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-guard-'))
@@ -113,4 +113,65 @@ test('guard: isInside does not treat a sibling with the same prefix as inside', 
   assert.equal(isInside('C:\\work\\app', 'C:\\work\\app-2\\x'), false)
   assert.equal(isInside('C:\\work\\app', 'C:\\work\\app\\x'), true)
   assert.equal(isInside('C:\\work\\app', 'C:\\work\\app'), true)
+})
+
+// ---- the widened list (0.3.2): more roots, plus a name rule ----
+
+test('guard: every widened home directory is refused, including the ones in a workspace', () => {
+  const env = workspace()
+  const widened = {
+    allowedRoots: buildAllowedRoots({ workspacePaths: [env.home] }),
+    deniedRoots: buildDeniedRoots({ homeDir: env.home }),
+  }
+  for (const name of ['.kube', '.azure', '.docker', '.gcloud', '.password-store', '.terraform.d']) {
+    const dir = path.join(env.home, name)
+    fs.mkdirSync(dir, { recursive: true })
+    const file = path.join(dir, 'config.yaml')
+    fs.writeFileSync(file, 'token: x', 'utf8')
+    assert.equal(checkSendable(file, widened).reason, 'denied-path', `${name} must stay home`)
+  }
+  // Single credential files directly in the home directory.
+  for (const name of ['.netrc', '.npmrc', '.credentials', '.git-credentials', '.pgpass']) {
+    const file = path.join(env.home, name)
+    fs.writeFileSync(file, 'secret', 'utf8')
+    assert.equal(checkSendable(file, widened).reason, 'denied-path', `${name} must stay home`)
+  }
+})
+
+test('guard: a credential file name is refused even inside a normal workspace', () => {
+  const env = workspace()
+  for (const name of ['id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa', '.env', '.npmrc', '.netrc', '.credentials', 'shadow', 'passwd']) {
+    const file = path.join(env.work, name)
+    fs.writeFileSync(file, 'secret', 'utf8')
+    const result = checkSendable(file, policy(env))
+    assert.equal(result.ok, false, `${name} must not be sent`)
+    assert.equal(result.reason, 'denied-name')
+  }
+  // The rule is the whole name, not a prefix or a substring.
+  for (const name of ['id_rsa.example', 'notes-passwd.md', '.env.local', 'shadow-box.png']) {
+    const file = path.join(env.work, name)
+    fs.writeFileSync(file, 'ok', 'utf8')
+    assert.equal(checkSendable(file, policy(env)).ok, true, `${name} is not a credential file name`)
+  }
+  // A whole directory called `passwd` is ordinary: the rule reads the file name only,
+  // which is exactly why it is a name rule and not a path-segment rule.
+  const other = workspace()
+  fs.mkdirSync(path.join(other.work, 'passwd'), { recursive: true })
+  fs.writeFileSync(path.join(other.work, 'passwd', 'report.md'), 'ok', 'utf8')
+  assert.equal(checkSendable(path.join(other.work, 'passwd', 'report.md'), policy(other)).ok, true)
+})
+
+test('guard: the name rule is case-insensitive, because Windows resolves .ENV to .env', () => {
+  const env = workspace()
+  const file = path.join(env.work, '.ENV')
+  fs.writeFileSync(file, 'secret', 'utf8')
+  // Realpath keeps the on-disk case on a case-sensitive filesystem, so this also
+  // proves the comparison lower-cases rather than trusting the platform.
+  assert.equal(isDeniedFileName('.ENV'), true)
+  assert.equal(checkSendable(file, policy(env)).ok, false)
+})
+
+test('guard: the two new reasons have their own sentence', () => {
+  assert.match(denialMessage('denied-name', 'x/id_rsa'), /凭据类文件/)
+  assert.notEqual(denialMessage('denied-name', 'x'), denialMessage('denied-path', 'x'))
 })

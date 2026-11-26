@@ -41,6 +41,45 @@ const NON_RETRYABLE_EXITS = new Set([0, 2, 3])
 /** How long an approval card waits before the silence is taken as "cancelled". */
 const APPROVAL_TIMEOUT_MS = 120_000
 
+/**
+ * How long after the last Feishu message a question may still be answered there.
+ *
+ * Whoever spoke last is the one being asked. Ten minutes is the width of "still
+ * sitting at the phone": past it, a question is very likely somebody standing at
+ * the keyboard with a terminal they expect to answer in.
+ */
+const QUESTION_ORIGIN_WINDOW_MS = 10 * 60 * 1000
+
+/** A cap on both in-memory origin maps, so a long-lived Host cannot grow them without bound. */
+const ORIGIN_MEMORY_LIMIT = 64
+
+/**
+ * Where the sidebar indicator reads the binding table from.
+ *
+ * A GET-only route on the Host's own web carrier. `dsh-client-modules` serves the
+ * page from the same origin, so no CORS rule is involved and nothing leaves the
+ * machine. It answers with session ids, which is exactly why it must authenticate:
+ * a named route on this carrier answers BEFORE the carrier's Host/Origin checks,
+ * so an unauthenticated route here is readable from any page the browser has open.
+ */
+const INDICATOR_PATH = '/dsh-feishu/bound'
+
+/** No caching, no sniffing, and no body on a refusal. */
+const INDICATOR_HEADERS = {
+  'content-type': 'application/json; charset=utf-8',
+  'cache-control': 'no-store',
+  'x-content-type-options': 'nosniff',
+}
+
+/**
+ * The first characters of every message this bridge delivers.
+ *
+ * It is added by the Host half after the user's text and before the model sees it,
+ * so a group message can never pass for something typed at the keyboard. Origin
+ * tracking reads the same prefix back — one string, two uses.
+ */
+const FEISHU_PROVENANCE_PREFIX = '[飞书群消息 '
+
 /** The five `resolveAgent` failure codes, each with a sentence a human can act on. */
 const AGENT_ERROR_TEXT = {
   'session/not-found': '这个会话不存在了。',
@@ -124,6 +163,13 @@ class Bridge {
     this.callPreviews = new Map()
     // Delivery ledger: see lib/deliverylog.js for why "uncertain" exists.
     this.deliveries = []
+    // Where each session's last user input came from. NOT persisted on purpose:
+    // after a restart the origin is unknown, and unknown must mean "do not claim"
+    // — a question shown on the desktop is better than one nobody can answer.
+    this.origins = new Map()
+    // Texts this bridge itself pushed as user messages (steer has no provenance
+    // prefix, so it is recognised by text instead).
+    this.injected = new Map()
     this.pending = new Map()
     this.seq = 0
     this.child = undefined
@@ -146,6 +192,94 @@ class Bridge {
       : []
     if (this.deliveries.length > 0) log('delivery-loaded', { entries: this.deliveries.length })
     return this.deliveries
+  }
+
+  // ---- the sidebar indicator (read-only, authenticated, one GET)
+  //
+  // The page's sidebar shows a session row per session and has a seat for
+  // "ambient row decorations" (`sidebar.session.row.trailing`). Those rows cannot
+  // know which sessions are reachable from Feishu, and a plugin putting that on
+  // screen needs the answer from the half that owns the binding table — this one.
+  //
+  // Nothing here is written to disk and nothing is pushed: the client polls, so a
+  // stale answer costs one interval and never leaves a file that disagrees with
+  // the table. The bridge is one process, so the table in memory IS the source of
+  // truth — the competitor this idea came from needed a file only because its
+  // indicator was a separate package.
+
+  /** Which sessions a Feishu chat can currently reach. */
+  indicatorPayload() {
+    const boundSessionIds = []
+    let activeSessionId = ''
+    let newest = -Infinity
+    for (const [sessionId, row] of this.groups.entries()) {
+      if (row.state !== LIVE) continue
+      boundSessionIds.push(sessionId)
+      // `>=` so a tie on the millisecond goes to the row bound last: two bindings in
+      // the same millisecond are not a case worth a monotonic counter, but picking
+      // the earlier one would be wrong for the only field that names one session.
+      const at = row.lastUsedAt ?? 0
+      if (at >= newest) {
+        newest = at
+        activeSessionId = sessionId
+      }
+    }
+    return { v: 1, activeSessionId, boundSessionIds, at: Date.now() }
+  }
+
+  /**
+   * Connection's own Host/Origin + browser-auth verdict for one request.
+   *
+   * Called from OUR route because the carrier's named routes answer before those
+   * checks (a plugin route that does not ask is public). Fails closed: no
+   * Connection service means no verdict, and no verdict means no session ids.
+   */
+  connectionRejection(request) {
+    const connection = this.ctx.get?.('connection')
+    const check = connection?.requestRejection
+    if (typeof check !== 'function') return 403
+    try {
+      const rejection = check.call(connection, { headers: request?.headers ?? {} })
+      return rejection === 401 || rejection === 403 ? rejection : undefined
+    } catch {
+      return 403
+    }
+  }
+
+  /** The resource handed to `webServer.register`: Fetch in, Fetch out. */
+  indicatorResource() {
+    return async (request) => {
+      const rejection = this.connectionRejection(request)
+      // Empty body on a refusal: the status is the whole answer, and the shape of
+      // a session id is not something an unauthorized caller gets to learn.
+      if (rejection !== undefined) return new Response(null, { status: rejection, headers: { 'cache-control': 'no-store' } })
+      return new Response(JSON.stringify(this.indicatorPayload()), { headers: INDICATOR_HEADERS })
+    }
+  }
+
+  /**
+   * Register the route if this deployment has a web carrier.
+   *
+   * Deliberately NOT in this module's `inject` list: `inject` gates the whole
+   * plugin, and a bridge that cannot serve one badge must still deliver messages.
+   * A headless deployment therefore loses the badge and keeps the bridge.
+   */
+  registerIndicatorRoute() {
+    const webServer = this.ctx.get?.('webServer')
+    if (webServer === undefined || typeof webServer.register !== 'function') {
+      log('indicator-route-skipped', { reason: 'no-web-server' })
+      return undefined
+    }
+    try {
+      const dispose = webServer.register({ kind: 'exact', path: INDICATOR_PATH, resource: this.indicatorResource() })
+      log('indicator-route-registered', { path: INDICATOR_PATH })
+      return dispose
+    } catch (error) {
+      // A duplicate (kind, path) throws: another copy of this plugin already owns
+      // the seat. The badge is then served by whoever got there first.
+      log('indicator-route-failed', { path: INDICATOR_PATH, detail: String(error && error.message) })
+      return undefined
+    }
   }
 
   async start() {
@@ -273,6 +407,10 @@ class Bridge {
     this.listen('approval/request', approval)
 
     ctx.on('session/event', (session, event) => this.onSessionEvent(session, event))
+    // A second, independent listener: origin tracking must run even for sessions
+    // this bridge cannot draw a card for, so it does not go through onSessionEvent
+    // (which returns early on an unbound or dead chat).
+    ctx.on('session/event', (session, event) => this.noteOriginFromEvent(session, event))
   }
 
   listen(event, listener) {
@@ -287,6 +425,58 @@ class Bridge {
     }
   }
 
+  /**
+   * Remember where one session's most recent user input came from.
+   *
+   * `feishu` is known for certain (this file produced that message); `desktop` is
+   * everything else, which in a single-machine setup means the GUI or a tool call.
+   * In memory only — see the comment in the constructor.
+   */
+  noteOrigin(sessionId, origin, at = Date.now()) {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    this.origins.delete(sessionId)
+    this.origins.set(sessionId, { origin, at })
+    while (this.origins.size > ORIGIN_MEMORY_LIMIT) {
+      this.origins.delete(this.origins.keys().next().value)
+    }
+  }
+
+  /**
+   * Classify a `user/message` session event.
+   *
+   * `deliver()` prefixes its text with an unfakeable provenance line, so that case
+   * is recognised by its prefix. `/steer` has no sender to name, so its text is
+   * remembered in `injected` for the one event it will produce.
+   */
+  noteOriginFromEvent(session, event) {
+    if (event?.type !== 'user/message') return
+    const sessionId = session?.id
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    const text = inboxText(event.data)
+    if (this.injected.delete(text)) {
+      this.noteOrigin(sessionId, 'feishu')
+      return
+    }
+    this.noteOrigin(sessionId, text.startsWith(FEISHU_PROVENANCE_PREFIX) ? 'feishu' : 'desktop')
+  }
+
+  /**
+   * Is the phone the right place to answer right now?
+   *
+   * This is the whole "whoever spoke last answers" rule. Without it the bridge
+   * claimed every question the moment it loaded, so a user sitting at the desktop
+   * saw a spinner forever while the question sat in a Feishu card they were not
+   * looking at — the reported bug was a forced DSH restart.
+   */
+  questionOriginVerdict(sessionId) {
+    const origin = this.origins.get(sessionId)
+    if (origin === undefined) return { claim: false, reason: 'no-record' }
+    const ageMs = Date.now() - origin.at
+    if (origin.origin !== 'feishu') return { claim: false, reason: 'desktop', ageSeconds: Math.round(ageMs / 1000) }
+    if (ageMs > QUESTION_ORIGIN_WINDOW_MS) return { claim: false, reason: 'stale', ageSeconds: Math.round(ageMs / 1000) }
+    return { claim: true }
+  }
+
   /** Claim a question so it reaches the phone, and hand it back if the relay dies. */
   async onUserQuestion(request, next) {
     if (this.config.auto_answer_user_questions === false) return next()
@@ -296,6 +486,20 @@ class Bridge {
     if (sessionId === undefined) return next()
     const binding = this.groups.entryForSession(sessionId)
     if (binding === undefined || binding.state === DEAD) return next()
+
+    // Whoever spoke last answers. Anything else — a desktop turn, silence for ten
+    // minutes, or an unknown origin after a restart — leaves the question to the
+    // GUI. There is deliberately no "hand it over after N seconds" fallback: two
+    // places able to answer the same question is worse than one that is wrong.
+    const verdict = this.questionOriginVerdict(sessionId)
+    if (verdict.claim !== true) {
+      log('question-deferred-to-desktop', {
+        sessionId,
+        reason: verdict.reason,
+        ...(verdict.ageSeconds === undefined ? {} : { ageSeconds: verdict.ageSeconds }),
+      })
+      return next()
+    }
 
     const rid = `q${++this.seq}`
     const answered = new Promise((resolve) => {
@@ -698,9 +902,11 @@ class Bridge {
     // The provenance line is added HERE, after the user's text and before it is
     // wrapped, so a group message can never be mistaken for something the user
     // typed at the keyboard — and nothing the user types can forge it.
-    const body = `[飞书群消息 ${String(senderOpenId ?? 'unknown')} @ ${String(chatId ?? 'unknown')}]\n${text}`
+    const body = `${FEISHU_PROVENANCE_PREFIX}${String(senderOpenId ?? 'unknown')} @ ${String(chatId ?? 'unknown')}]\n${text}`
     const message = createUserMessage({ content: [{ type: 'text', text: body }], source: { kind: 'user' } })
     this.ctx.agents.withoutInitiator(() => agent.followup(message))
+    // The user is at the phone as of now: the next question belongs there.
+    this.noteOrigin(sessionId, 'feishu')
     log('deliver-accepted', { sessionId })
     let flushed = false
     try {
@@ -777,6 +983,11 @@ class Bridge {
     const { createUserMessage } = await this.llm()
     const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
     this.ctx.agents.withoutInitiator(() => result.agent.steer(message))
+    // A steer keeps the bare text (there is no sender to name), so the origin
+    // classifier recognises it by remembering it for the event it will produce.
+    while (this.injected.size >= ORIGIN_MEMORY_LIMIT) this.injected.delete(this.injected.keys().next().value)
+    this.injected.set(text, true)
+    this.noteOrigin(sessionId, 'feishu')
     log('steer-accepted', { sessionId })
     return { ok: true }
   }
@@ -1023,12 +1234,18 @@ export function apply(ctx) {
   }
 
   const bridge = new Bridge(ctx, config, configPath)
+  // Registered here rather than in start(): the badge is about the binding table,
+  // which exists even while the relay is restarting or an instance lock is busy.
+  const disposeIndicator = bridge.registerIndicatorRoute()
   void bridge.start().catch((error) => log('start-failed', { detail: String(error && error.stack) }))
   ctx.effect(() => () => {
     log('plugin-disposing')
     bridge.stop()
+    if (typeof disposeIndicator === 'function') {
+      try { disposeIndicator() } catch { /* the carrier is going away anyway */ }
+    }
   })
 }
 
 /** Internals exposed for tests only: no production path imports this. */
-export const __test = { Bridge, codeOf, lockName, AGENT_ERROR_TEXT, bridgeVersion, bridgeIdentity, greetingText, migrateState }
+export const __test = { Bridge, codeOf, lockName, AGENT_ERROR_TEXT, bridgeVersion, bridgeIdentity, greetingText, migrateState, INDICATOR_PATH }

@@ -19,8 +19,10 @@
 6. **一轮一张进度卡**：创建有 in-flight 门闩（并发两次 update 也只建一张），patch 遵守 `card_patch_min_interval_ms`。
 7. **`cordis.patch.yml` 的 `id` 与包名是两件事**：`id: feishu-bridge` 是 profile 条目标识，**改名会留孤儿条目**；包名是 `dsh-feishu`。
 8. **`bridge/` 与 `lib/` 只许 `node:` 内置**（`@larksuiteoapi/node-sdk` 是唯一运行时依赖，且它不是内置的例外——它就在 `dependencies` 里）。
+9. **谁最后说话，谁回答问题**：`user-questions/request` 只在「该会话最近一次输入来自飞书且在 10 分钟内」时才抢。来源只记在内存里，重启后是「未知」，未知就不抢。**没有「等 N 秒没人答就交给桌面」的兜底**——一个问题只能有一个归属，否则两边能同时答。
+10. **指示灯路由必须自鉴权**：DSH 的具名路由**先应答、后检查**，`/dsh-feishu/bound` 里那句 `connection.requestRejection` 是它唯一的门。拿不到 verdict 就 403，**永不退化成「不鉴权也回答」**。
 
-## 3. 五步验证清单（装完 / 改完 / 升级后）
+## 3. 验证清单（装完 / 改完 / 升级后，五步 + 一条徽标）
 
 1. **进程活着**：`%LOCALAPPDATA%\dsh-feishu\bridge.log` 里依次出现
    `{"side":"plugin","event":"..."}`（插件启动）→ `{"side":"relay","event":"state-loaded",...}` → **`{"event":"ready","feishu":"real","credential":"verified"}`** → **`{"event":"announced","chats":N,"version":"x.y.z"}`**。
@@ -28,7 +30,8 @@
 2. **宿主这侧通**：群里发 `/diag`。要点：`宿主：通`（NDJSON 往返活）、`飞书：real`、`调用：{...}`（本进程计数）。回「这条没处理成功：…」说明宿主方法抛错，把那行原文贴出来。
 3. **投递真的通**：群里发一句普通文字。**该看到**三件事：自己那条消息被贴上 `Typing` → 变 `CheckMark`（或失败变 `CrossMark` + 一句原因）；进度卡出现并**原地刷新**（不是每条新消息）；回合结束后回答以卡片形式回来。
 4. **失败路径能出声**：把某个群 `/unbind` 后再发一句 → 必须收到 `CrossMark` + 「这个群还没接到 DSH 会话」。**收不到就是回执链路断了**，别继续验别的。
-5. **单测与哨兵**：`node --test test/*.test.mjs` 全绿；`node scripts/compat-check.mjs`（monorepo 根）**70 PASS / 0 FAIL / 0 STALE**。STALE 不是 DSH 变了，是这张表的 `sites` 过期了。
+5. **单测与哨兵**：`node --test test/*.test.mjs` 全绿；`node scripts/compat-check.mjs`（monorepo 根）**73 PASS / 0 FAIL / 0 STALE**。STALE 不是 DSH 变了，是这张表的 `sites` 过期了。
+6. **侧栏徽标（0.4.0 起）**：绑定的会话在侧栏行尾该有一个青色 `IM` 徽标。没有先看 `bridge.log` 有没有 `indicator-route-registered`；然后 `curl http://127.0.0.1:<GUI 端口>/dsh-feishu/bound`——**用浏览器打开**（裸 curl 没有 cookie，应该得到 403，那是正确行为，不是坏的）。
 
 ## 4. 误诊手册（每条都真机撞过）
 
@@ -46,10 +49,10 @@
 
 ## 5. 改动前的自检顺序
 
-1. `node --check index.js bridge/relay.mjs bridge/feishu.mjs lib/paths.js`
-2. `node --test test/lib.test.mjs test/cards.test.mjs test/fileguard.test.mjs test/receipt.test.mjs test/feishu.test.mjs test/relay.test.mjs test/plugin.test.mjs test/defaults.test.mjs`
+1. `node --check index.js client.js bridge/relay.mjs bridge/feishu.mjs lib/paths.js`
+2. `node --test test/lib.test.mjs test/cards.test.mjs test/fileguard.test.mjs test/receipt.test.mjs test/deliverylog.test.mjs test/feishu.test.mjs test/relay.test.mjs test/plugin.test.mjs test/indicator.test.mjs test/defaults.test.mjs`
 3. `node test/smoke.mjs`（mock 端到端，19 项）
-4. `node scripts/compat-check.mjs`（宿主接口哨兵）
-5. 真机：第 3 节五步。
+4. `node scripts/compat-check.mjs`（宿主接口哨兵，73 条）
+5. 真机：第 3 节六步。
 
 **别做的三件事**：别为了变绿放宽断言；别手改 `%LOCALAPPDATA%\dsh-feishu` 里的状态；别把 `--feishu=mock` 以外的假客户端路径带上生产（`FEISHU_BRIDGE_FEISHU_MODE` 只给测试）。

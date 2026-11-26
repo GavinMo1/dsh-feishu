@@ -25,7 +25,7 @@ npm i @larksuiteoapi/node-sdk
 
 ## 配
 
-状态目录：`%LOCALAPPDATA%\dsh-feishu\`
+状态目录：Windows `%LOCALAPPDATA%\dsh-feishu\`；macOS `~/Library/Application Support/dsh-feishu/`；其它平台 `$XDG_STATE_HOME` 或 `~/.local/state` 下的 `dsh-feishu/`（0.4.0 起三支分开，macOS 不读 XDG）。`FEISHU_BRIDGE_STATE` 可以覆盖到任意位置。
 
 > **0.2.0 改名时自动迁移**：插件从 `dsh-feishu-bridge` 改名为 `dsh-feishu`，状态目录也从 `cc-feishu-dsh` 改成 `dsh-feishu`。首次启动时若新目录不存在、旧目录存在，就**整目录移动**过去（含 `config.json` / `groups.json` / `seen.json` / `cards.json`，ACL 跟着对象走，`config.json` 仍然只有本账号可读），并记一条 `state-migrated`；**两个目录都存在时不动**（不合并、不覆盖），记一条 `state-migration-skipped`。`FEISHU_BRIDGE_STATE` / `FEISHU_BRIDGE_CONFIG` 覆盖照旧生效，设了就完全不迁移。
 
@@ -90,7 +90,7 @@ icacls "$dir\config.json" /inheritance:r /grant:r "$env:USERNAME:(R,W)"
 ## 测试
 
 ```powershell
-npm test                    # 141 个单测：状态文件、去重、路由、卡片、回执、限流、插件
+npm test                    # 249 个单测：状态文件、去重、路由、卡片、回执、限流、投递账本、文件门、插件、指示灯
 node test/smoke.mjs         # 19 项端到端：假宿主 + 假飞书，走真实 NDJSON
 ```
 
@@ -118,3 +118,11 @@ node test/smoke.mjs         # 19 项端到端：假宿主 + 假飞书，走真�
 > **投递账本**（0.3.0 起）：每条进群的消息都记一行 `delivered / failed / uncertain`，落在 `<状态目录>\delivery.json`（有界 500 条）。`uncertain` 是**承认确认不了**，它**不会被自动重试**——重试一条可能已经送达的消息等于让同一件事跑两遍。`/delivery` 看最近 10 条；`/delivery retry <id>` 只重发**文字**、不重跑工具；`uncertain` 的条目要加 `--force`。
 
 > **`/compact` 走宿主命令**（0.3.0 起）：群里发 `/compact`，桥会把**绑定会话的 agent** 交给宿主的命令注册表（`ctx.commands.execute`）去压，而不是把 `/compact` 当提示词投进去——投进去只会变成一句用户消息。这台 DSH 没有该命令、会话正忙、以及宿主的六个失败码，各自翻成一句人话。**不接受参数**（宿主版本也不接受）。
+
+> **谁最后说话，谁回答问题**（0.4.0 起）：模型的提问只在「这个会话最近一次输入来自飞书、且在 10 分钟内」时才发到群里；你正在电脑前打字，问题就留在桌面弹。来源只记在内存里，重启后算「未知」，未知也留给桌面——**宁可桌面弹，也不要没人能答**。没有「等 N 秒没人答就交给桌面」的兜底：一个问题只能有一个归属。判断依据是日志里那行 `question-deferred-to-desktop`（带 `reason` 与距上次飞书输入的秒数）。
+
+> **侧栏会告诉你哪条会话在手机上**（0.4.0 起）：能被飞书群触达的会话，在侧栏行尾有一个青色 `IM` 徽标（不可点，纯提示）。它读的是宿主自己的一条只读路由 `/dsh-feishu/bound`，**这条路由自己鉴权**（`connection.requestRejection`）——DSH 的具名路由先应答、后检查，不自鉴权的插件路由等于任何网页都能读到你的 session id。没登录的请求得到 403 且**没有响应体**。侧栏的行尾席位在鼠标悬停/键盘聚焦时会隐藏（宿主行为），所以悬停时看不到徽标是正常的。
+>
+> **徽标要一次 DSH 重启才出现**：客户端半边（`client.js`）属于浏览器产物，宿主的 boot manifest 只在启动时收集一次。
+
+> **能发出去的本地文件更少了**（0.4.0 起）：除工作区/会话 cwd 白名单外，`~` 下 17 个凭据位置永不外发（`.ssh .gnupg .aws .azure .kube .gcloud .docker .password-store .terraform.d .config .claude .dsh` + 单文件 `.netrc .npmrc .credentials .git-credentials .pgpass`），并且**文件名精确命中** `id_rsa id_ed25519 id_ecdsa id_dsa .env .npmrc .netrc .credentials shadow passwd` 时，即使在正常工作区里也拒发。误伤面：工作区里真叫 `passwd`/`shadow` 的文件发不出去——这是有意的取舍，那种名字的文件一进聊天就收不回。
