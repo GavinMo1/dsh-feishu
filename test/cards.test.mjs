@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import {
   sanitizeForCard, splitForText, splitForCards, truncateBytes, byteLength,
   progressCard, questionCard, resultCards, serialize, countElements,
-  tidyMd, mendEmphasis, gistOf, subtle,
+  tidyMd, mendEmphasis, gistOf, subtle, answerTitle, plainText, TITLE_LIMIT,
   CARD_BYTE_LIMIT, MAX_CARD_ELEMENTS, isContentError,
 } from '../lib/cards.js'
 import { ChatRateLimiter } from '../lib/ratelimit.js'
@@ -243,9 +243,9 @@ test('CASE cards: tidyMd puts a space around bold that hugs text', () => {
   console.log('CASE cards: tidyMd puts a space around bold that hugs text')
   assert.equal(tidyMd('这是**重点**内容'), '这是 **重点** 内容')
   assert.equal(tidyMd('中文**粗体**中文'), '中文 **粗体** 中文')
-  // Known, accepted cost (see the tidyMd doc comment): a space lands before the
-  // punctuation. A thin space beats `**通了**：` rendered verbatim.
-  assert.equal(tidyMd('**通了**：这是回答'), '**通了** ：这是回答')
+  // 0.1.9: full-width punctuation carries its own spacing, so nothing is added —
+  // the live card showed `发图 。` and that is a typo, not a fix.
+  assert.equal(tidyMd('**通了**：这是回答'), '**通了**：这是回答')
   // Already spaced: leave it alone rather than doubling the space.
   assert.equal(tidyMd('已经 **留白** 的'), '已经 **留白** 的')
 })
@@ -277,7 +277,7 @@ test('CASE cards: prose stays a markdown element and keeps its markers', () => {
   const summary = card.body.elements[0]
   assert.equal(summary.tag, 'markdown', 'prose must never degrade to plain_text')
   assert.equal(typeof summary.content, 'string')
-  assert.match(summary.content, /\*\*通了\*\* /, 'bold keeps a trailing space so Feishu renders it')
+  assert.match(summary.content, /\*\*通了\*\*，/, 'bold survives next to a Chinese comma, with no added space')
   assert.match(summary.content, /`cards\.js`/, 'inline code survives')
   assert.match(summary.content, /\[说明\]\(https:\/\/open\.feishu\.cn\)/, 'a link survives with its schema')
   const panel = findTag(card, 'collapsible_panel')[0]
@@ -362,21 +362,25 @@ function innerSpaces(text) {
   return bad
 }
 
-test('CASE cards: bold wrapping inline code keeps its pair intact', () => {
-  console.log('CASE cards: bold wrapping inline code keeps its pair intact')
-  // The reported shape. The only space is OUTSIDE, after the closing marker.
-  assert.equal(tidyMd('换成 **`Typing`**。'), '换成 **`Typing`** 。')
-  assert.deepEqual(innerSpaces(tidyMd('换成 **`Typing`**。')), [])
-  const out = tidyMd('把 `Typing` 换成 **`Typing`** 再试')
-  assert.equal((out.match(/\*\*/g) ?? []).length, 2, 'both markers survive')
-  assert.deepEqual(innerSpaces(out), [])
+test('CASE cards: bold wrapping inline code is downgraded to the code alone', () => {
+  console.log('CASE cards: bold wrapping inline code is downgraded to the code alone')
+  // 0.1.9: the live card shows `**` + code + `**` as three literal pieces — the
+  // platform cannot nest a code span inside bold, so pairing was never the issue.
+  // Dropping the markers keeps the code, which is the part that carries meaning.
+  assert.equal(tidyMd('换成 **`Typing`**。'), '换成 `Typing`。')
+  assert.equal((tidyMd('换成 **`Typing`**。').match(/\*\*/g) ?? []).length, 0, 'no literal asterisks left')
+  assert.equal(tidyMd('x**`c`**y'), 'x`c`y')
+  // Mixed content loses the decoration too, and keeps every word.
+  assert.equal(tidyMd('**先用 `Typing` 再删**'), '先用 `Typing` 再删')
+  // A code span of its own is untouched, and so is plain bold next to it.
+  assert.equal(tidyMd('`**字面**` 与 **真粗**'), '`**字面**` 与 **真粗**')
 })
 
 test('CASE cards: bold hugging Chinese still gets a space, outside only', () => {
   console.log('CASE cards: bold hugging Chinese still gets a space, outside only')
-  // The 0.1.5 behaviour that must not regress.
-  assert.equal(tidyMd('这是一个**重点**，'), '这是一个 **重点** ，')
-  assert.equal(tidyMd('**通了**：这是回答'), '**通了** ：这是回答')
+  // The 0.1.5 rule that must not regress: a letter beside the pair gets a space.
+  assert.equal(tidyMd('这是一个**重点**，'), '这是一个 **重点**，')
+  assert.equal(tidyMd('前文**重点**后文'), '前文 **重点** 后文')
 })
 
 test('CASE cards: two bold spans on one line never become a heading', () => {
@@ -393,13 +397,17 @@ test('CASE cards: two bold spans on one line never become a heading', () => {
   assert.equal(tidyMd('**小结**：'), '### 小结')
 })
 
-test('CASE cards: full-width punctuation gets its space on the outside', () => {
-  console.log('CASE cards: full-width punctuation gets its space on the outside')
-  for (const punct of ['，', '。', '：', '；', '！', '？']) {
-    const out = tidyMd(`前文**重点**${punct}后文`)
-    assert.equal(out, `前文 **重点** ${punct}后文`, `space before ${punct}, never inside`)
-    assert.deepEqual(innerSpaces(out), [])
+test('CASE cards: full-width punctuation gets no space on either side', () => {
+  console.log('CASE cards: full-width punctuation gets no space on either side')
+  // 0.1.9: `发图。` became `发图 。` on the live card. These characters already
+  // carry their own breathing room in CJK typesetting, so the pair is not padded
+  // against them — on either side.
+  for (const punct of ['，', '。', '：', '；', '！', '？', '、', '）', '》', '」', '』']) {
+    assert.equal(tidyMd(`前文**重点**${punct}后文`), `前文 **重点**${punct}后文`, `no space after ${punct}`)
+    assert.equal(tidyMd(`${punct}**重点**后文`), `${punct}**重点** 后文`, `no space before ${punct}`)
   }
+  // A letter still gets its space, so the pair is padded only where it matters.
+  assert.equal(tidyMd('前文**重点**后文'), '前文 **重点** 后文')
 })
 
 test('CASE cards: a bold span that wraps a line break closes with its space', () => {
@@ -629,6 +637,61 @@ test('CASE card model: a step on its own wakes nobody', () => {
   }
   // Half the patches of the pre-0.1.5 model, which answered every step as well.
   assert.equal(updates, 30)
+})
+
+// -------------------------------------------------- 0.1.9: the answer's header
+//
+// The live card showed the answer's first sentence twice: once as a big coloured
+// heading, once as the first line of the body right underneath it. The header now
+// has to earn its place — a short answer gets none at all, a long one gets at most
+// twenty characters of plain text, and a useless first line falls back to the
+// state word plus the session name.
+
+const LONG_ANSWER = [
+  '**结论**：`Typing` 是最贴切的回报表情，因为它的语义就是"正在处理"。',
+  '',
+  '第二条理由是它比 `OnIt` 更容易一眼认出，不需要额外的解释文字。',
+  '',
+  '最后补充一条边界：已撤回的消息不能加表情，这种情形保持静默。',
+].join('\n')
+
+test('CASE cards: an answer title is twenty characters at most', () => {
+  console.log('CASE cards: an answer title is twenty characters at most')
+  const title = answerTitle(LONG_ANSWER)
+  assert.ok(title !== '', 'a long answer deserves a header')
+  assert.ok(title.length <= TITLE_LIMIT, `title is ${title.length} characters: ${title}`)
+  assert.ok(title.length <= 20)
+})
+
+test('CASE cards: an answer title carries no markdown markers', () => {
+  console.log('CASE cards: an answer title carries no markdown markers')
+  const title = answerTitle(LONG_ANSWER)
+  assert.doesNotMatch(title, /\*\*/, 'no bold markers in a plain_text header')
+  assert.doesNotMatch(title, /[`_~#[\]]/, `no markup of any kind: ${title}`)
+  // The neighbouring paragraphs must not leak in either.
+  assert.doesNotMatch(title, /第二条理由/, 'the title is the first sentence, not the summary of everything')
+})
+
+test('CASE cards: a short answer gets no header at all', () => {
+  console.log('CASE cards: a short answer gets no header at all')
+  for (const markdown of ['通了。', '```js\nconst a = 1\n```']) {
+    const card = resultCards({ markdown })[0]
+    assert.equal('header' in card, false, `${JSON.stringify(markdown.slice(0, 12))} needs no title`)
+    assert.ok(card.body.elements.length > 0, 'the body is still there')
+    assert.ok(card.config.summary.content !== '', 'the chat list still has a preview')
+  }
+  // And a long answer does get one, so the rule is a threshold and not a blanket.
+  assert.equal('header' in resultCards({ markdown: LONG_ANSWER })[0], true)
+})
+
+test('CASE cards: a first line that is not a sentence falls back to state and session', () => {
+  console.log('CASE cards: a first line that is not a sentence falls back to state and session')
+  const table = '| 项 | 值 |\n| --- | --- |\n| a | 1 |\n\n| 项 | 值 |\n| --- | --- |\n| b | 2 |\n| c | 3 |\n| d | 4 |'
+  assert.equal(answerTitle(table, { state: 'done', sessionName: '统筹' }), '已完成 · 统筹')
+  assert.equal(answerTitle(table, { state: 'failed' }), '出错')
+  // A table that opens a normal answer is skipped, not used as the title.
+  const tableFirst = `| 项 | 值 |\n| --- | --- |\n| a | 1 |\n\n${'第二段说明为什么这样选，以及还有哪些边界需要注意。'.repeat(2)}`
+  assert.match(answerTitle(tableFirst), /^第二段说明/, 'the sentence below the table is the title')
 })
 
 test('CASE card model: no undefined value leaks into a card', () => {
