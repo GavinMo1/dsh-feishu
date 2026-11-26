@@ -38,6 +38,10 @@ icacls "$dir\config.json" /inheritance:r /grant:r "$env:USERNAME:(R,W)"
 
 > **凭据有两份**（Windows 侧 `%LOCALAPPDATA%\cc-feishu-dsh\config.json`、WSL 侧 `/root/.claude/channels/feishu/config.json`）。在飞书开放平台重置 `app_secret` 后，**两边都要改**：Windows 侧改完重启 DSH；WSL 侧改完 `systemctl --user restart feishu-relay.service`。只改一边 = 另一边静默连不上。
 
+> **`ready` 之前先验凭据**（0.1.3 起）：长连接握手本身**不校验** `app_id`/`app_secret`——飞书对伪造的 app_id 一样完成握手，所以旧版本会对着无效凭据宣布 `ready`，直到第一条消息才暴露。现在宣告 `ready` 前先用 `tenant_access_token/internal` 探一次：被飞书拒绝 → `fatal credential-invalid` + 退出码 3（不可重试，凭据错了重启没用）；只是探不通（网络/DNS）→ `credential-unreachable` + 退出码 1（可重试，走插件退避）。
+
+> **群还在不在是三态**（0.1.3 起）：只认 `232006`/`232011`/`99992356` 与 `chat_status === 'dissolved'` 为「群没了」；限流、权限、网络抖动一律返回「未知」——不解绑、不重建群，只发一条说明。
+
 ## 用
 
 私聊机器人：

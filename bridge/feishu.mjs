@@ -14,6 +14,115 @@ import path from 'node:path'
 export const SUBSCRIBED_EVENTS = ['im.message.receive_v1', 'card.action.trigger']
 
 /**
+ * The only Feishu error codes that mean "this chat is gone for good".
+ *
+ * 232006 chat not found, 232011 chat deleted, 99992356 chat dissolved. Everything
+ * else — 99991400 rate limit, 1663 permission, a socket reset — says nothing about
+ * the chat, and treating it as "gone" used to create twin groups and write into
+ * dead chat ids.
+ */
+export const CHAT_GONE_CODES = Object.freeze([232006, 232011, 99992356])
+
+/** Pull a numeric Feishu code out of any shape the SDK throws. */
+export function feishuErrorCode(error) {
+  const candidates = [error?.code, error?.response?.data?.code, error?.data?.code, error?.error?.code]
+  for (const value of candidates) {
+    const code = Number(value)
+    if (Number.isFinite(code)) return code
+  }
+  return undefined
+}
+
+/**
+ * Three-state chat probe.
+ * @param {{status?: string, error?: any}} input response status, or the thrown error.
+ * @returns {boolean|null} true = the chat is there; false = Feishu said it is gone
+ *   (safe to drop the binding); null = unknown (keep the binding, do not rebuild).
+ */
+export function chatAliveVerdict({ status, error }) {
+  if (error === undefined) return status === 'dissolved' ? false : true
+  const code = feishuErrorCode(error)
+  if (code !== undefined && CHAT_GONE_CODES.includes(code)) return false
+  return null
+}
+
+/**
+ * Classify a `tenant_access_token/internal` response.
+ *
+ * Needed because the long-connection handshake is NOT a credential check: Feishu
+ * completes it for a fabricated app_id, so `ws-connected` and `ready` used to be
+ * emitted for credentials that could never send a single message.
+ * @param {any} response body of the token call.
+ */
+export function tokenVerdict(response) {
+  const raw = response?.code ?? response?.data?.code
+  const code = Number(raw)
+  const token = response?.tenant_access_token ?? response?.data?.tenant_access_token
+  const message = String(response?.msg ?? response?.data?.msg ?? '')
+  if (code === 0) {
+    if (typeof token === 'string' && token !== '') return { ok: true, kind: 'verified' }
+    return { ok: false, kind: 'rejected', detail: 'tenant_access_token/internal returned no token' }
+  }
+  const shown = Number.isFinite(code) ? String(code) : String(raw ?? '?')
+  return { ok: false, kind: 'rejected', detail: `tenant_access_token/internal code ${shown}${message === '' ? '' : `: ${message}`}` }
+}
+
+/**
+ * Run one credential probe and classify the outcome.
+ * @param {() => Promise<any>} probe performs the light authenticated call.
+ * @returns {Promise<{ok: boolean, kind: string, detail?: string}>} `kind` is
+ *   `verified` / `rejected` (Feishu refused the credential) / `unreachable`
+ *   (the call never got an answer — a transient condition, not a verdict).
+ */
+export async function verifyCredentialWith(probe) {
+  let response
+  try {
+    response = await probe()
+  } catch (error) {
+    return { ok: false, kind: 'unreachable', detail: String(error?.message ?? error) }
+  }
+  return tokenVerdict(response)
+}
+
+/**
+ * The relay's stop decision for a credential probe result.
+ *
+ * `auth: true` means the credential itself was refused — a restart cannot fix it,
+ * so the relay exits with its non-retryable auth code. `auth: false` is a probe
+ * that never got an answer (network, DNS, timeout): transient, so the exit stays
+ * retryable and the plugin's backoff loop may try again.
+ * @param {{ok: boolean, kind: string, detail?: string}|undefined} credential
+ * @returns {{auth: boolean, reason: string}|undefined} stop decision, or undefined to continue.
+ */
+export function credentialStopVerdict(credential) {
+  if (credential === undefined || credential.ok === true) return undefined
+  if (credential.kind === 'rejected') return { auth: true, reason: 'credential-invalid' }
+  return { auth: false, reason: 'credential-unreachable' }
+}
+
+/**
+ * An SDK logger that writes to stderr.
+ *
+ * The SDK's default logger prints `[info]: [...]` to stdout, and stdout is this
+ * process's NDJSON channel — those lines arrived at the host as `bad-frame`.
+ */
+export function createStderrSdkLogger() {
+  const render = (value) => {
+    try {
+      return typeof value === 'string' ? value : JSON.stringify(value)
+    } catch {
+      return String(value)
+    }
+  }
+  const write = (level) => (...args) => {
+    try {
+      process.stderr.write(`${JSON.stringify({ at: new Date().toISOString(), side: 'sdk', level, args: args.map(render) })}\n`)
+    } catch { /* logging must never break the bridge */ }
+  }
+  return { error: write('error'), warn: write('warn'), info: write('info'), debug: write('debug'), trace: write('trace') }
+}
+
+/**
  * Normalize one Feishu message event into the shape the relay routes.
  * @param {any} data raw event payload.
  * @returns {{messageId: string, chatId: string, chatType: string, senderOpenId: string, createTimeMs: number, text: string, resources: {fileKey: string, type: string, name: string}[], raw: any} | null}
@@ -123,6 +232,8 @@ function createMockClient({ dir, log }) {
   const client = {
     mode: 'mock',
     async start() { record('start', {}) },
+    /** The mock cannot have invalid credentials; the relay's real path is unchanged. */
+    async verifyCredentials() { return { ok: true, kind: 'mock' } },
     async stop() { record('stop', {}) },
     async sendText(chatId, text) {
       const messageId = `om_mock_${state.nextMessage++}`
@@ -187,9 +298,11 @@ function createMockClient({ dir, log }) {
 }
 
 /** The real client, driven by the official SDK over a long connection. */
-function createRealClient({ appId, appSecret, log }) {
+function createRealClient({ appId, appSecret, log, __base }) {
   let sdk
-  let base
+  // `__base` is a test-only seam: an injected transport of the same shape as the
+  // SDK client, so the request/verdict paths can be exercised without a socket.
+  let base = __base
   let ws
   const listeners = { onMessage: null, onCardAction: null }
   const seenTokens = new Set()
@@ -199,10 +312,17 @@ function createRealClient({ appId, appSecret, log }) {
   return {
     mode: 'real',
     async start() {
+      if (base !== undefined) {
+        log?.('transport-injected', {})
+        return
+      }
       sdk = await import('@larksuiteoapi/node-sdk')
       const Lark = sdk.default ?? sdk
-      base = new Lark.Client({ appId, appSecret, domain: Lark.Domain?.Feishu })
-      const dispatcher = new Lark.EventDispatcher({}).register({
+      // Everything the SDK logs goes to stderr: stdout is the NDJSON channel, and
+      // an `[info]: [...]` line on it reads to the host as a bad frame.
+      const logger = createStderrSdkLogger()
+      base = new Lark.Client({ appId, appSecret, domain: Lark.Domain?.Feishu, logger, loggerLevel: Lark.LoggerLevel?.warn })
+      const dispatcher = new Lark.EventDispatcher({ logger, loggerLevel: Lark.LoggerLevel?.warn }).register({
         'im.message.receive_v1': async (data) => {
           // Acknowledge fast: the long-connection window is 3 seconds and a slow
           // handler makes Feishu retry the same event (15s/5m/1h/6h).
@@ -216,9 +336,24 @@ function createRealClient({ appId, appSecret, log }) {
           return { toast: { type: 'info', content: '已收到' } }
         },
       })
-      ws = new Lark.WSClient({ appId, appSecret, loggerLevel: Lark.LoggerLevel?.warn })
+      ws = new Lark.WSClient({ appId, appSecret, logger, loggerLevel: Lark.LoggerLevel?.warn })
       await ws.start({ eventDispatcher: dispatcher })
       log?.('ws-connected', { appId })
+    },
+    /**
+     * Prove the credential with one light authenticated call.
+     *
+     * `ws-connected` is not evidence: Feishu completes the handshake for a
+     * fabricated app_id, so the bridge used to announce `ready` with credentials
+     * that could never send anything, and only the first message exposed it.
+     */
+    async verifyCredentials() {
+      if (typeof base?.request !== 'function') return { ok: false, kind: 'unreachable', detail: 'SDK client exposes no request() to probe with' }
+      return verifyCredentialWith(() => base.request({
+        method: 'POST',
+        url: '/open-apis/auth/v3/tenant_access_token/internal',
+        data: { app_id: appId, app_secret: appSecret },
+      }))
     },
     async stop() {
       try { await ws?.close?.() } catch { /* best effort */ }
@@ -260,12 +395,14 @@ function createRealClient({ appId, appSecret, log }) {
       return { chats: (listed?.data?.items ?? []).map((item) => ({ chatId: item.chat_id, name: item.name })) }
     },
     async chatAlive(chatId) {
+      let info
       try {
-        const info = await base.im.v1.chat.get({ path: { chat_id: chatId } })
-        return info?.data?.chat_status !== 'dissolved'
-      } catch {
-        return false
+        info = await base.im.v1.chat.get({ path: { chat_id: chatId } })
+      } catch (error) {
+        // Only a "gone" code means gone; a rate limit or a blip is not a verdict.
+        return chatAliveVerdict({ error })
       }
+      return chatAliveVerdict({ status: info?.data?.chat_status })
     },
     async downloadResource({ messageId: sourceMessageId, fileKey, type, name }) {
       const response = await base.im.v1.messageResource.get({
@@ -295,5 +432,5 @@ export function createFeishu(options) {
   if (options.appId === undefined || options.appSecret === undefined) {
     throw new Error('feishu: appId and appSecret are required in real mode')
   }
-  return createRealClient({ appId: options.appId, appSecret: options.appSecret, log: options.log })
+  return createRealClient({ appId: options.appId, appSecret: options.appSecret, log: options.log, __base: options.__base })
 }

@@ -47,7 +47,9 @@ function fakeCtx(options = {}) {
         if (agent === undefined) return { error: { code: 'session/not-found' } }
         return { agent }
       },
-      list: () => ({ items: options.sessions ?? [] }),
+      // Async on purpose: the host's `list` is async, and a fake that resolves
+      // synchronously hides a missing `await` in `listSessions` (it did once).
+      async list() { return { items: options.sessions ?? [] } },
       async create() {
         if (options.createThrows === true) throw new Error('create failed')
         return { sessionId: 'sess-new' }
@@ -196,7 +198,7 @@ test('binding: persisted bindings survive a reload and stay consistent both ways
   assert.deepEqual(third.resolveChat('oc_1'), { unmapped: true })
 })
 
-test('listSessions: a live session contributes its title, a cold one a usable fallback', () => {
+test('listSessions: a live session contributes its title, a cold one a usable fallback', async () => {
   const ctx = fakeCtx({
     sessions: [
       { sessionId: 'sess-live', cwd: 'D:\\work\\alpha', running: true },
@@ -206,7 +208,7 @@ test('listSessions: a live session contributes its title, a cold one a usable fa
   const live = ctx.addAgent('sess-live', { title: '统筹' })
   live.session.__title = '统筹'
   const bridge = makeBridge(ctx)
-  const { sessions } = bridge.listSessions()
+  const { sessions } = await bridge.listSessions()
   assert.equal(sessions[0].title, '统筹')
   assert.match(sessions[1].title, /^beta · sess-col/)
   assert.equal(sessions[0].running, true)

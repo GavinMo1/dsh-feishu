@@ -199,3 +199,33 @@ test('card model: assistant text is extracted from the content array, not from a
   assert.equal(messageText({ content: 'plain' }), 'plain')
   assert.equal(messageText({}), '')
 })
+
+test('card model: reasoning blocks never reach the visible text', () => {
+  // The live symptom: the chat showed the model's thinking above the answer.
+  // A reasoning block carries `text` too, so "collect every block with a text
+  // field" put both in the result body.
+  const message = {
+    content: [
+      { type: 'reasoning', text: 'The bridge works. Now: report success...' },
+      { type: 'text', text: '通了 —— 你这条消息就是它落在 DSH 里的原样。' },
+    ],
+  }
+  assert.equal(messageText(message), '通了 —— 你这条消息就是它落在 DSH 里的原样。')
+  const model = new CardModel({ sessionName: '统筹' })
+  model.apply({ type: 'turn/start', data: { turn: 1 } })
+  model.apply({ type: 'assistant/message', data: { message } })
+  assert.equal(model.resultText, '通了 —— 你这条消息就是它落在 DSH 里的原样。')
+  assert.doesNotMatch(model.resultText, /report success/)
+})
+
+test('card model: a type-less block still counts as text (older shapes)', () => {
+  assert.equal(messageText({ content: [{ text: 'a' }, { type: 'text', text: 'b' }] }), 'ab')
+})
+
+test('card model: two assistant messages append, reasoning still excluded', () => {
+  const model = new CardModel({ sessionName: 's' })
+  model.apply({ type: 'turn/start', data: { turn: 1 } })
+  model.apply({ type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: 'think-1' }, { type: 'text', text: 'one' }] } } })
+  model.apply({ type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: 'think-2' }, { type: 'text', text: 'two' }] } } })
+  assert.equal(model.resultText, 'one\n\ntwo')
+})

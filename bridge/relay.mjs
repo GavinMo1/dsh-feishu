@@ -22,7 +22,7 @@ import { files } from '../lib/paths.js'
 import { progressCard, questionCard, noticeCard, serialize, splitForText, truncateBytes, TEXT_BYTE_LIMIT } from '../lib/cards.js'
 import { ChatRateLimiter } from '../lib/ratelimit.js'
 import { parseInbound, parseAnswerText, applyClick } from '../lib/commands.js'
-import { createFeishu, normalizeInbound, normalizeCardAction } from './feishu.mjs'
+import { createFeishu, credentialStopVerdict, normalizeInbound, normalizeCardAction } from './feishu.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const EXIT_CONFIG = 2
@@ -234,7 +234,15 @@ class Relay {
       onCardAction: (data) => this.onCardAction(data),
     })
     await this.feishu.start()
-    log('ready', { feishu: this.feishu.mode, allowed: this.allowed.size })
+    // A long-connection handshake proves nothing: Feishu completes it for a
+    // fabricated app_id, so before announcing `ready` the credential is proven by
+    // one light authenticated call. Rejected -> fatal and non-retryable (a restart
+    // cannot fix a wrong secret); unreachable -> exit 1, which the plugin's
+    // restart loop backs off on (a network blip is not a verdict).
+    const credential = typeof this.feishu.verifyCredentials === 'function' ? await this.feishu.verifyCredentials() : undefined
+    const stop = credentialStopVerdict(credential)
+    if (stop !== undefined) fail(stop.auth ? EXIT_AUTH : 1, stop.reason, { detail: credential.detail })
+    log('ready', { feishu: this.feishu.mode, allowed: this.allowed.size, credential: credential?.kind ?? 'unverified' })
     if (this.feishu.mode === 'mock') log('MOCK-MODE', { note: '假飞书：没有真的连飞书，发出的消息只在本地记录' })
   }
 
@@ -845,10 +853,19 @@ class Relay {
     const existing = (bindings.bindings ?? []).find((item) => item.sessionId === match.sessionId)
     if (existing !== undefined) {
       const alive = await this.feishu.chatAlive(existing.chatId)
-      if (alive) {
+      if (alive === true) {
         await this.sendNotice({ chatId: event.chatId, text: `「${match.title}」已经绑在群 ${existing.name}（${existing.chatId}）上了。` })
         return
       }
+      if (alive === null) {
+        // Unknown is not gone: a rate limit or a blip must not spawn a twin group
+        // and must not unbind a chat that is probably still there.
+        log('chat-alive-unknown', { sessionId: match.sessionId, chatId: existing.chatId })
+        await this.sendNotice({ chatId: event.chatId, text: `「${match.title}」已经绑在群 ${existing.name}（${existing.chatId}）上了，但这会儿问不到飞书那个群还在不在（限流或网络问题）。先不动它；确实要重建，用 /unbind 再 /bind。` })
+        return
+      }
+      // alive === false: Feishu said the chat is gone — fall through and make a new one.
+      log('chat-gone', { sessionId: match.sessionId, chatId: existing.chatId })
     }
     const chat = await this.feishu.createChat({ name: `DSH · ${match.title}`, ownerOpenId: this.config.ownerOpenId })
     this.count('createChat')

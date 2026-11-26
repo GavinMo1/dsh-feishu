@@ -426,8 +426,12 @@ class Bridge {
     }
   }
 
-  listSessions() {
-    const rows = this.ctx.sessionController.list({}, undefined) ?? { items: [] }
+  // `sessionController.list` is async on the host (`@Remote('list')`): awaiting it
+  // is not optional. Without the await this returns the Promise, `rows.items` is
+  // undefined, and every caller silently sees an EMPTY session list — for `/bind`
+  // that reads as "no such session" with no error anywhere.
+  async listSessions() {
+    const rows = (await this.ctx.sessionController.list({}, undefined)) ?? { items: [] }
     const items = Array.isArray(rows.items) ? rows.items : []
     const sessions = items.map((item) => {
       let title
