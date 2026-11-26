@@ -223,3 +223,19 @@ node test/smoke.mjs        (FEISHU_BRIDGE_STATE=<temp>)
 - **`probeDeliver` 已删除**（连同两条测试）：账本接管了「确认」这件事，那个只会答「是」的方法没有存在理由。
 - **`/compact`**：`index.js` 新增 `runHostCommand()` → `ctx.commands.execute(agent, '/compact', [], signal)`（`resolveAgent` 拿绑定会话的 agent，和 deliver/steer 同一条路）。relay 把结果翻成人话：`Compacted 37 history items (~12000 tokens).` →「压完了，收掉 37 条历史（约 12k tokens）」；`undefined` →「这台 DSH 没有 /compact」；六个 `ManualCompactionError` 码各自一句；**`busy` 是常态不是错误**（「正忙，等它停下来再压」），不重试不排队。已加进 `COMMANDS` 白名单与 `/help`。
 - **Linux 前置**：实例锁在非 Windows 走 unix socket（带 stale 探测），`lib/paths.js` 在非 Windows 用 `XDG_STATE_HOME` / `~/.local/state`。CI workflow 还没建（统筹裁定后补）。
+
+### 0.3.1 的 CI 交不了：token 缺 `workflow` scope（2026-11-26）
+
+`.github/workflows/ci.yml` 已经写好并在本地跑过（文件在仓库工作树里），但 **push 被 GitHub 拒了**：
+
+```
+! [remote rejected] main -> main (refusing to allow an OAuth App to create or update
+  workflow `.github/workflows/ci.yml` without `workflow` scope)
+```
+
+`gh auth status` 的 token scopes 是 `gist, read:org, repo` —— **没有 `workflow`**。这是账号授权范围问题，不是文件问题。两条解法（都需要用户动手，我做不了）：
+
+1. `gh auth refresh -s workflow`（会开浏览器走一次设备码），然后 `git add .github/workflows/ci.yml && git commit && git push`；
+2. 或者换一个带 `workflow` scope 的 PAT 推这一个文件。
+
+所以 **0.3.1 这次提交只含代码与测试（`2da1cca`），不含 workflow 文件**；提交信息里写了 CI 的设计，但那一条要等上面任一步做完才真正生效。workflow 内容本身没有争议：两 job（ubuntu + windows）、node 24、九个单测文件 + smoke + compat，**compat 在 `cannot locate app.asar` 时 skip（exit 2 且匹配该串），其它非 0 一律 fail，不用 `continue-on-error`**。
